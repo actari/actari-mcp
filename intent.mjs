@@ -11,6 +11,7 @@ export const WORK_LOGS_PATH = "/api/mcp/work-logs";
 export const FEATURE_QUESTIONS_PATH = "/api/mcp/read/feature-questions";
 export const SYSTEM_MAP_PATH = "/api/mcp/read/system-map";
 export const FEATURE_QUESTION_ANSWER_PATH = "/api/mcp/feature-questions/answer";
+export const FEATURE_HANDOFF_PATH = "/api/mcp/features/handoff";
 export const ARCHITECTURE_REVIEW_PATH = "/api/mcp/read/architecture-review";
 export const ARCHITECTURE_REVIEW_TEXT_PATH = "/api/mcp/architecture/review";
 export const ARCHITECTURE_CHECK_PATH = "/api/mcp/read/architecture-check";
@@ -505,6 +506,10 @@ export function featureQuestionAnswerUrlFromBase(base) {
 	return `${normalizeBaseUrl(base)}${FEATURE_QUESTION_ANSWER_PATH}`;
 }
 
+export function featureHandoffUrlFromBase(base) {
+	return `${normalizeBaseUrl(base)}${FEATURE_HANDOFF_PATH}`;
+}
+
 // ============ клиент API намерений ============
 
 function authHeaders(target, extra = {}) {
@@ -797,6 +802,61 @@ export async function postFeatureQuestionAnswer({ target, body, timeoutMs = INTE
 		payload,
 		(data) => typeof data?.question === "object" && data.question !== null,
 	);
+}
+
+// Сдача фичи (спека mcp-handoff-feature §2): 200 done | already_done; 409 с outcome
+// "blocked" — условия сдачи не выполнены (тело отдаём целиком), другой 409 — отказ.
+export async function postFeatureHandoff({ target, body, timeoutMs = INTENT_TIMEOUT_MS }) {
+	let res;
+	try {
+		res = await fetch(featureHandoffUrlFromBase(target.url), {
+			method: "POST",
+			headers: authHeaders(target, { "content-type": "application/json" }),
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(timeoutMs),
+		});
+	} catch (err) {
+		return { kind: "unavailable", error: networkError(err) };
+	}
+	const payload = await readJson(res);
+	if (res.status === 409 && payload?.outcome === "blocked")
+		return { kind: "blocked", body: payload };
+	if (res.status === 403) {
+		return {
+			kind: "forbidden",
+			reason: typeof payload?.reason === "string" ? payload.reason : null,
+		};
+	}
+	if (res.status === 409) {
+		return {
+			kind: "rejected",
+			reason: payload?.reason ?? payload?.message ?? payload?.error ?? null,
+		};
+	}
+	return classifyFeatureQuestionsResponse(
+		res,
+		payload,
+		(data) => data?.outcome === "done" || data?.outcome === "already_done",
+	);
+}
+
+export function formatHandoffResult(body) {
+	const title = body?.feature?.title ?? "?";
+	const url = body?.feature?.url ? ` (${body.feature.url})` : "";
+	if (body?.outcome === "already_done") return `Фича уже сдана: ${title} — ничего не записано`;
+	const lines = [`Фича сдана: ${title}${url}. Статус DONE. Выпуск регистрирует record_release.`];
+	if (body?.warnings) lines.push(`Предупреждения: ${body.warnings}`);
+	return lines.join("\n");
+}
+
+export function formatHandoffBlocked(body) {
+	const lines = [`Фича не сдана: ${body?.message ?? body?.reason ?? "условия сдачи не выполнены"}`];
+	const unmet = (body?.handoffChecks ?? []).filter((check) => check?.ok === false);
+	if (unmet.length > 0) lines.push(`Не выполнено: ${unmet.map((check) => check.label).join("; ")}`);
+	const tasks = body?.blockingTasks ?? [];
+	if (tasks.length > 0)
+		lines.push(`Мешающие задачи: ${tasks.map((task) => task.title).join("; ")}`);
+	return lines.join("\n");
 }
 
 const QUESTION_STATUS_RU = { OPEN: "открыт", ANSWERED: "отвечен", WITHDRAWN: "снят" };

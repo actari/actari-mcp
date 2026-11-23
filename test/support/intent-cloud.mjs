@@ -147,6 +147,9 @@ export function startIntentCloud(
 		// ответ POST /api/mcp/feature-questions/answer: статус и тело; по умолчанию 200 {question}
 		answerStatus = 200,
 		answerBody = null,
+		// ответ POST /api/mcp/features/handoff: статус и тело; по умолчанию 200 done
+		handoffStatus = 200,
+		handoffBody = null,
 	} = {},
 ) {
 	const state = {
@@ -171,6 +174,8 @@ export function startIntentCloud(
 		// что реально ушло в облако: GET review, POST review (тело), GET check
 		architectureQueries: { review: [], reviewText: [], check: [] },
 		answers: [],
+		// тела POST handoff — что реально ушло в облако
+		handoffs: [],
 		// id намерения -> "task_deleted" | "feature_deleted": задачу или фичу удалил человек.
 		deleted: new Map(),
 	};
@@ -474,6 +479,21 @@ export function startIntentCloud(
 					});
 				}
 				return send(200, featureQuestions);
+			}
+
+			if (path.endsWith("/api/mcp/features/handoff")) {
+				if (req.method !== "POST") return send(404, { error: "Unknown endpoint" });
+				state.handoffs.push(body);
+				if (handoffStatus !== 200) return send(handoffStatus, handoffBody ?? {});
+				return send(
+					200,
+					handoffBody ?? {
+						outcome: "done",
+						status: "DONE",
+						feature: { id: "f-1", title: "Прогноз", url: "https://cloud.test/features/f-1" },
+						warnings: null,
+					},
+				);
 			}
 
 			if (path.endsWith("/api/mcp/feature-questions/answer")) {

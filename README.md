@@ -236,6 +236,13 @@ thread, signed with the token owner's name and marked "via MCP". The feature is
 addressed by the same `(project, slug)` key as `publish_intent`, in the
 project's `cloud_workspace_id`.
 
+`handoff_feature { project, slug | feature, note? }` hands off an accepted
+feature before release: the same transition as the "Hand off" button (status
+DONE, history event with source MCP). An open task or unmet condition returns a
+refusal naming it and changes nothing; a repeat call on a handed-off feature is
+a no-op. The release itself is still registered separately with
+`record_release`.
+
 `system_map { project, element?, level?, query? }` reads the workspace's system
 map (C4 context, containers, components and domain entities) as text:
 `element` is a map key such as `backend_api` (description, technologies,

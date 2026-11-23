@@ -72,6 +72,8 @@ import {
 	formatNotices,
 	formatReleaseRejection,
 	formatAnswerResult,
+	formatHandoffBlocked,
+	formatHandoffResult,
 	formatFeatureQuestions,
 	formatPublishRejection,
 	formatPublishResult,
@@ -86,6 +88,7 @@ import {
 	formatWhen,
 	parseJournalAt,
 	postArchitectureReview,
+	postFeatureHandoff,
 	postFeatureQuestionAnswer,
 	postIntentPublish,
 	postIntentRelease,
@@ -2327,9 +2330,9 @@ const TOOLS = [
 	{
 		name: "architecture_review",
 		description:
-			"Разбор фичи AI-архитектором из облака: затронутые компоненты и сущности карты системы, " +
-			"действующие ADR, конфликты, риски и вопросы архитектора (со статусами и id для " +
-			"feature_questions / answer_question). Ровно одно из: slug — сохранённый разбор опубликованной " +
+			"Разбор фичи AI-архитектором из облака для раздела «## Архитектура» спеки: затронутые " +
+			"компоненты и сущности карты системы, действующие ADR, конфликты, риски. Это ограничения " +
+			"для плана, вопросов архитектору разбор не создаёт. Ровно одно из: slug — сохранённый разбор опубликованной " +
 			"фичи (текст фичи изменился или разбора нет — облако ставит свежий в очередь, ответ «поставлен в " +
 			"очередь», повторите через минуту); text — синхронный разбор черновика брифа без записи (до " +
 			"полутора минут). Нет карты системы, AI выключен или облако недоступно — вернёт строку " +
@@ -2441,6 +2444,46 @@ const TOOLS = [
 			});
 			if (result.kind === "ok") return formatAnswerResult(question_id, result.body.question);
 			throw new Error(featureQuestionsFailure("answer_question", row, result));
+		},
+	},
+	{
+		name: "handoff_feature",
+		description:
+			"Сдать принятую фичу до выпуска — тот же переход, что кнопка «Сдать фичу»: статус DONE, " +
+			"карточка в «Готовых», в истории событие с источником MCP. Фича — ключ (project, slug) " +
+			"или feature (id намерения либо ключ задачи); ровно одно из двух. Незакрытая задача или " +
+			"невыполненные условия — отказ с причиной, ничего не меняется; повторный вызов для сданной " +
+			"фичи ничего не пишет. Выпуск на прод регистрирует отдельно record_release.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				project: { type: "string", description: "Проект журнала (с cloud_workspace_id)" },
+				slug: { type: "string", description: "Slug фичи (ключ вместе с project)" },
+				feature: {
+					type: "string",
+					description: "Id намерения или ключ задачи (ACT-12) вместо slug",
+				},
+				note: {
+					type: "string",
+					description: "Заметка к сдаче (до 2000 символов) — в историю фичи",
+				},
+			},
+			required: ["project"],
+		},
+		handler: async ({ project, slug, feature, note }) => {
+			if (Boolean(slug) === Boolean(feature)) {
+				throw new Error("handoff_feature: нужно ровно одно из slug и feature");
+			}
+			const { target, row } = featureQuestionsTarget(project);
+			const body = slug
+				? { workspaceId: row.cloud_workspace_id, project, slug }
+				: { workspaceId: row.cloud_workspace_id, feature };
+			if (note) body.note = note;
+			const result = await postFeatureHandoff({ target, body, timeoutMs: INBOX_TIMEOUT });
+			if (result.kind === "ok") return formatHandoffResult(result.body);
+			if (result.kind === "blocked") throw new Error(formatHandoffBlocked(result.body));
+			if (result.kind === "forbidden" && result.reason) throw new Error(result.reason);
+			throw new Error(featureQuestionsFailure("handoff_feature", row, result));
 		},
 	},
 	{
@@ -2664,7 +2707,8 @@ const PROTOCOL_INSTRUCTIONS = `Журнал задач для AI-агентов 
 Статусы меняются только через события журнала (инструменты), не через базу.
 Намерения облака: inbox → take → draft_task с intent_task_id. Человек может отменить, закрыть или забрать намерение и поменять критерии — сервер откажет в акте и скажет почему; intent_status показывает состояние, release_intent отпускает взятое. Фича из локального флоу: publish_intent { project, slug, title, text, acceptance_criteria } создаёт или обновляет в облаке фичу с намерением (ключ project+slug), дальше take.
 Карта системы пространства (C4 и домен): system_map { project, element?, level?, query? } — уровень, элемент со связями или поиск; только чтение, собирается в облаке на странице «Система».
-Архитектор: architecture_review { project, slug | text } — разбор фичи (затронутые элементы карты, действующие ADR, конфликты, вопросы архитектора) по опубликованной фиче или по черновику брифа; architecture_check { task_id } — действующие ADR затронутых элементов для приёмки (с маркерами «Искать в диффе»). Вопросы архитектора видны в feature_questions с ролью «архитектор», отвечать на них — answer_question. Нет карты или AI выключен — ответ-строка «Архитектура: <причина>», работа продолжается без блока.
+Архитектор: architecture_review { project, slug | text } — разбор фичи для раздела «## Архитектура» спеки (затронутые элементы карты, действующие ADR, конфликты, риски) по опубликованной фиче или по черновику брифа; architecture_check { task_id } — действующие ADR затронутых элементов для приёмки (с маркерами «Искать в диффе»). Нет карты или AI выключен — ответ-строка «Архитектура: <причина>», работа продолжается без блока.
+Сдать принятую фичу до выпуска: handoff_feature { project, slug | feature } — тот же переход, что кнопка «Сдать фичу»; выпуск — отдельно record_release.
 Выпуск на прод — record_release (событие Released, не привязано к задаче) с notes — название и фраза «что нового» на каждый пункт; после sync облако рассылает уведомление.`;
 
 // Инструкции собираются на каждом initialize: политика и предупреждения — по

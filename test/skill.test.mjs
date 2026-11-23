@@ -202,7 +202,6 @@ test("скилл feature: шаг «3b. Architecture» между облаком 
 		"project, slug",
 		"## Архитектура",
 		"ADR",
-		"ответьте на вкладке «Архитектура» фичи или ответом боту",
 		"queued",
 		"up to 3 times with 60 s",
 		"no_map",
@@ -211,11 +210,16 @@ test("скилл feature: шаг «3b. Architecture» между облаком 
 	]) {
 		assert.ok(step.includes(needle), `в шаге 3b есть ${needle}`);
 	}
-	assert.match(step, /plan|tasks/i, "пока вопросы открыты, задачи не строятся");
-	assert.match(
+	assert.match(step, /constraints/, "разбор — ограничения для решений");
+	assert.doesNotMatch(
+		step,
+		/Open questions|ответьте на вкладке/i,
+		"остановки на вопросах архитектора нет",
+	);
+	assert.doesNotMatch(
 		section(text, "## 2. Intent"),
-		/3b/,
-		"шаг 2 называет остановку на вопросах архитектора",
+		/3b|architect questions/,
+		"шаг 2 не называет остановку на вопросах архитектора",
 	);
 	assert.ok(text.split("\n").length <= 250, "скилл не длиннее 250 строк");
 

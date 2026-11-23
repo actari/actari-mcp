@@ -39,8 +39,8 @@ Without a registered project the journal refuses every task and artifact.
 
 ## 2. Intent
 
-This is the **only stop before acceptance** for the person's decision. The one
-other stop is open architect questions in step 3b. Do not ask anything else.
+This is the **only stop before acceptance** for the person's decision.
+Do not ask anything else.
 
 Show the person, in a few lines:
 
@@ -79,16 +79,13 @@ do not publish your own.
 
 After the intent exists (step 2 or 3) and before any task is cut:
 `architecture_review { project, slug }` with the intent slug. The answer is
-a text with a status. Treat it as input to the decisions below.
+a text with a status. Treat it as constraints for the decisions below; it
+never stops the work and asks the person nothing.
 
 - `status: ok` — put the answer into the task texts as a section `## Архитектура`
   (and into the spec, if the project keeps one). Valid ADRs and conflicts
   in it bind your decisions: do not contradict a valid ADR; if the feature
   must, say so and plan a replacing ADR.
-- Open questions from the architect — **stop**. Show the questions as they
-  are and say "ответьте на вкладке «Архитектура» фичи или ответом боту".
-  Cut no tasks while they are open. After the answers, call
-  `architecture_review` again and put the answers into the section.
 - `status: queued` — the cloud is still working: repeat up to 3 times with 60 s
   between, then go on without the block.
 - `status: no_map`, `status: not_found`, `status: unavailable`, a cloud refusal, no such tool, or a

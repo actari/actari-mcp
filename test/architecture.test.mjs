@@ -18,8 +18,7 @@ import {
 
 const tmpDir = () => mkdtempSync(join(tmpdir(), "actari-architecture-"));
 
-const REVIEW_TEXT =
-	"Разбор архитектора (актуален)\n\n## Затронуто\n- Файлы [files] — компонент\n\n## Вопросы архитектора\n- [открыт] Нужен ли транскодер? (id: q-1)";
+const REVIEW_TEXT = "Разбор архитектора (актуален)\n\n## Затронуто\n- Файлы [files] — компонент";
 const DRAFT_TEXT = "Разбор архитектора (черновик)\n\n## Затронуто\n- Файлы [files] — компонент";
 const CHECK_TEXT =
 	"Проверка по архитектуре: Видео (demo/2026-11-02-video-1)\n\n## Действующие решения (1)\n- Подписанные ссылки (adr:a1)\n  Искать в диффе: SignedFileLink";
@@ -67,7 +66,9 @@ test("architecture_review { project, slug }: GET с пространством �
 	const { c, cloud } = await setup(t, { cloudOptions: { architecture: fakeArchitecture } });
 	const res = await c.tool("architecture_review", { project: "demo", slug: "video" });
 	assert.equal(res.ok, true, res.text);
-	assert.match(res.text, /\(id: q-1\)/);
+	assert.match(res.text, /## Затронуто/);
+	assert.doesNotMatch(res.text, /Вопрос/);
+	assert.doesNotMatch(res.text, /\(id: q-1\)/);
 	assert.match(res.text, /\(video\)$/);
 	assert.deepEqual(cloud.state.architectureQueries.review, [
 		{ project: "demo", workspaceId: WS.id, slug: "video" },
@@ -265,4 +266,26 @@ test("инструкции сервера упоминают архитекто�
 	});
 	assert.match(init.result.instructions, /architecture_review/);
 	assert.match(init.result.instructions, /architecture_check/);
+});
+
+test("описание architecture_review и инструкции сервера: разбор без вопросов архитектора", async (t) => {
+	const { c } = await setup(t);
+	const tools = (await c.call("tools/list", {})).result.tools;
+	const review = tools.find((item) => item.name === "architecture_review");
+	assert.match(review.description, /## Архитектура/);
+	assert.match(review.description, /затронутые/);
+	assert.match(review.description, /конфликты, риски/);
+	assert.doesNotMatch(review.description, /вопрос[а-я]* архитектора/i);
+	assert.doesNotMatch(review.description, /answer_question/);
+
+	const init = await c.call("initialize", {
+		protocolVersion: "2024-11-05",
+		capabilities: {},
+		clientInfo: { name: "test", version: "0" },
+	});
+	const line = init.result.instructions.split("\n").find((row) => row.startsWith("Архитектор:"));
+	assert.ok(line, "в инструкциях есть строка «Архитектор: …»");
+	assert.match(line, /architecture_review/);
+	assert.match(line, /architecture_check/);
+	assert.doesNotMatch(line, /вопрос/i);
 });
