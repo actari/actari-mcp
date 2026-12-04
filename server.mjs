@@ -1267,6 +1267,7 @@ const TOOLS = [
 			required: ["project", "items"],
 		},
 		handler: ({ project, items, ref, summary, notes }) => {
+			requireProject(project);
 			const list = [
 				...new Set(
 					(Array.isArray(items) ? items : [])

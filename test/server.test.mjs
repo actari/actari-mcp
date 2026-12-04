@@ -398,12 +398,23 @@ test("record_release: пустые items — отказ", async (t) => {
 	assert.match(r.error, /нужен хотя бы один пункт выпуска/);
 });
 
-test("record_release: незарегистрированный проект — отказ", async (t) => {
+test("record_release: незарегистрированный проект — понятный отказ с подсказкой, а не ошибка триггера", async (t) => {
 	const c = startClient(t);
 
 	const r = await c.tool("record_release", { project: "ghost", items: ["a"] });
 	assert.equal(r.ok, false);
-	assert.match(r.error, /not registered/);
+	assert.match(r.error, /Проект "ghost" не зарегистрирован — сначала register_project/);
+	assert.doesNotMatch(r.error, /not registered/);
+
+	// Проект проверяется раньше остальных аргументов: пустые items не заслоняют причину.
+	const empty = await c.tool("record_release", { project: "ghost", items: [] });
+	assert.equal(empty.ok, false);
+	assert.match(empty.error, /Проект "ghost" не зарегистрирован/);
+
+	const events = new DatabaseSync(c.dbPath)
+		.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'Released'")
+		.get();
+	assert.equal(events.n, 0, "событие Released не записано");
 });
 
 test("draft_task: guards id и slug", async (t) => {
