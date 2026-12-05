@@ -164,7 +164,13 @@ evidence: <commands run and their result>
 architecture: нет | проверка недоступна — <причина>
   - adr:<id> — <что расходится> — <блокирует | не блокирует>
 findings: <what is wrong or doubtful, one per line>
+checks:
+- ran: <command> → <result>
+- not verified: <what>
 ```
+
+`checks:` lists every command the acceptor ran (one `- ran:` line each) and
+what it could not check (`- not verified:`); the cloud shows this list.
 
 A change that contradicts a valid ADR with no replacing ADR is a finding;
 it blocks unless the task asked to change that decision.
@@ -238,3 +244,29 @@ title a user would recognise and one phrase about what changed for them.
 With the cloud connected, call `sync` right after so the release is pushed
 and the notification goes out. Without it, tell the person the release is
 recorded in the local journal only.
+
+## 8. Check what's done
+
+Used when the work already exists: "check my last commit" (the first-run phrase
+from `actari`). Nothing is built; one task proves what is there.
+
+1. Call `draft_task` with the title "Check done work: <short hash> <subject>"
+   and a `task_text` whose first line is "Check of done work: commit <hash>",
+   then the files and checks involved. This is how the record is marked as a
+   check of done work. Keep the normal order for everything else (policy
+   first; if it requires an artifact before drafting, the "passport:
+   <project>" doc is that artifact; on a conflict tell the person and use the
+   normal cycle).
+2. `delegate { task_id, executor: "subagent" }` (`inline` without subagents).
+3. `submit_report`: what the commit does, from `git show --stat <hash>` and its
+   message. Files are not changed: no edits, no commits, no new files.
+4. Acceptance as in section 5, by a separate subagent: it runs the commands
+   from the passport's `## Checks` itself. With no commands it reads the change
+   and writes `nothing to run` in `checks:`. The verdict has the `checks:`
+   section (`- ran: <command> → <result>`, `- not verified: <what>`); record
+   it as `acceptance: <task_id>`, then `accept` with the evidence.
+
+**An empty task.** "Do the task" with no text: propose one small improvement
+whose result a command from the passport can check (a missing test, a
+typo-sized fix). One task, one intent; the person's "yes" to the first-run
+question is the only stop. Then sections 4-6.

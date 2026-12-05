@@ -38,6 +38,7 @@ import {
 	syncStateKey,
 	syncStatePath,
 	syncUrlFromBase,
+	toCloudEvent,
 	writeSyncConfig,
 } from "../sync.mjs";
 
@@ -578,6 +579,56 @@ test("pushJournal: Dropped уходит в push как обычное lifecycle-
 		capturedEvents.some((e) => e.type === "Dropped" && e.taskId === "test/dropped-one"),
 		"событие Dropped есть в принятом облаком батче",
 	);
+});
+
+test("pushJournal: ProjectRegistered уходит в облако без root_path, локальный журнал не меняется", async (t) => {
+	const dir = tmpDir();
+	const dbPath = join(dir, "journal.db");
+	const { db, raw } = openDb(dbPath);
+	db.exec(readFileSync(SCHEMA, "utf8"));
+	raw("_general", "ProjectRegistered", { name: "test", root_path: "/tmp/test" });
+	db.close();
+
+	let capturedEvents = [];
+	const cloud = await startMockCloud(t, {
+		postWarnings: (events) => {
+			capturedEvents = events;
+			return [];
+		},
+	});
+	const config = { url: cloud.url, token: TOKEN, journalId: JOURNAL };
+
+	const r = await pushJournal({ dbPath, config });
+	assertOneTarget(r, { pushed: 1, lastSeq: 1 });
+	const sent = capturedEvents.find((e) => e.type === "ProjectRegistered");
+	assert.ok(sent, "ProjectRegistered дошёл до облака");
+	assert.equal(sent.payload.name, "test");
+	assert.equal("root_path" in sent.payload, false, "root_path не уходит в облако");
+
+	const check = new DatabaseSync(dbPath, { readOnly: true });
+	try {
+		const row = check.prepare("SELECT payload FROM events WHERE type = 'ProjectRegistered'").get();
+		assert.equal(JSON.parse(row.payload).root_path, "/tmp/test", "локально root_path остался");
+	} finally {
+		check.close();
+	}
+});
+
+test("toCloudEvent: вырезает root_path только у ProjectRegistered и не мутирует вход", () => {
+	const registered = {
+		seq: 1,
+		taskId: "_general",
+		type: "ProjectRegistered",
+		at: "2026-01-01",
+		payload: { name: "x", root_path: "/Users/u/x" },
+	};
+	const out = toCloudEvent(registered);
+	assert.deepEqual(out.payload, { name: "x" });
+	assert.equal(out.seq, 1);
+	assert.equal(registered.payload.root_path, "/Users/u/x", "вход не изменён");
+
+	const other = { seq: 2, taskId: "a/b", type: "Delegated", at: "t", payload: { root_path: "/p" } };
+	assert.equal(toCloudEvent(other), other, "другие типы возвращаются как есть");
 });
 
 test("pushJournal: Released уходит в push, eventProject берёт проект из payload", async (t) => {

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { ADR_FORMAT_HINT, parseAdrSections } from "./adr.mjs";
 import { readEnv } from "./env.mjs";
+import { collectPassport } from "./passport.mjs";
 import {
 	createEmbedder,
 	embeddingsConfig,
@@ -871,6 +872,29 @@ function scheduleEmbeddingFill(embedder) {
 }
 
 const TOOLS = [
+	{
+		name: "collect_passport",
+		description:
+			"Read-only snapshot of a repository for the project passport: stack, checks, agent rules and recent commits " +
+			"(README, manifests, CLAUDE.md/AGENTS.md and git log only; never .env, keys or secrets). Returns markdown " +
+			"with a last_commit line. Show it to the owner; after a yes, send it with record_artifact kind=doc, " +
+			'title "passport: <project>" (same title again = new version of the same record).',
+		inputSchema: {
+			type: "object",
+			properties: {
+				root_path: { type: "string", description: "Repository root on disk" },
+				commits: { type: "number", description: "How many recent commits to list (default 10)" },
+			},
+			required: ["root_path"],
+		},
+		handler: ({ root_path, commits = 10 }) => {
+			try {
+				return collectPassport({ rootPath: root_path, commits }).markdown;
+			} catch (err) {
+				throw new Error(`cannot read ${root_path}: ${err.code ?? err.message}`);
+			}
+		},
+	},
 	{
 		name: "search_precedents",
 		description:
@@ -2747,6 +2771,26 @@ function buildInstructions() {
 }
 
 const PROMPTS = [
+	{
+		name: "passport",
+		description:
+			"Collect the project passport (stack, checks, rules, recent commits), show it, and after a yes save it to the journal",
+		arguments: [
+			{
+				name: "project",
+				description: "Project name (empty: resolve from the current directory)",
+				required: false,
+			},
+		],
+		build: ({ project = "" }) => `Build or refresh the project passport.
+
+Project: "${project}" (if empty, resolve it from the current directory with resolve_project; register_project if it is missing).
+
+Step 1: collect_passport { root_path: <project root> } - read-only, never opens .env or keys.
+Step 2: show the owner the result: the stack, checks, rules and the last commit. Ask ONE question: send this passport to the journal? Do not write anything before the answer.
+Step 3: after a yes: record_artifact { project, kind: "doc", title: "passport: ${project || "<project>"}", body: <the markdown from step 1> }. The same title again creates a new version of the same record, not a second one.
+Step 4: say that the passport is saved and which commit it is based on (last_commit).`,
+	},
 	{
 		name: "tasks",
 		description: "Показать журнал делегирования: задачи, поиск, инциденты",

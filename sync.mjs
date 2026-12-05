@@ -420,13 +420,24 @@ export function resolveSyncScope({
 // Общие события (task_id = _general: инциденты и артефакты уровня журнала) при
 // АКТИВНОЙ фильтрации не уезжают: их тексты сплошь и рядом называют конкретные
 // проекты, в чужое пространство им нельзя.
-// ProjectRegistered тоже не уезжает: в облаке у него нет проекции
-// (planJournalEventMutation → kind: "none"), а payload несёт локальный root_path.
+// ProjectRegistered при активной области тоже не уезжает: в облаке у него нет
+// проекции (planJournalEventMutation → kind: "none"). Без области он уезжает,
+// но без локального root_path — см. toCloudEvent.
 export function shouldSyncEvent(event, scope) {
 	if (!scope) return true;
 	if (event.type === "ProjectRegistered") return false;
 	const project = eventProject(event);
 	return project !== null && scope.has(project);
+}
+
+// Событие в том виде, в каком оно уезжает в облако. У ProjectRegistered вырезается
+// root_path: абсолютный путь папки проекта облаку не нужен, а несёт имя
+// пользователя машины. Остальные поля остаются; вход не мутируется.
+export function toCloudEvent(event) {
+	if (event.type !== "ProjectRegistered") return event;
+	if (!event.payload || typeof event.payload !== "object") return event;
+	const { root_path: _rootPath, ...payload } = event.payload;
+	return { ...event, payload };
 }
 
 // Нужна ли пересинхронизация с нуля: область расширилась, значит за курсором
@@ -627,7 +638,9 @@ export async function pushToTarget({ dbPath, target: config, env = process.env, 
 			}
 
 			const beyond = allEvents.filter((event) => event.seq > from);
-			const rows = beyond.filter((event) => shouldSyncEvent(event, scope.projects));
+			const rows = beyond
+				.filter((event) => shouldSyncEvent(event, scope.projects))
+				.map(toCloudEvent);
 			if (scope.projects) {
 				wsLog(
 					`actari-sync: область — ${scope.source === "env" ? "ACTARI_SYNC_PROJECTS" : "маппинг"}: ` +

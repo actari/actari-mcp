@@ -37,13 +37,14 @@ the cloud with `inbox` / `take`. The
 project (`set_policy`) or in the cloud workspace and read with `get_policy`.
 The cloud adds the board, acceptance and the team on top of the journal.
 
-**1. Sign up and create a workspace** in the cloud, then **issue an MCP
-token** on the MCP tokens page (a write token — a read-only one cannot
-connect).
+**1. Sign up and create a workspace** in the cloud. The "Start" screen of the
+workspace issues an MCP token (a write token) with one button and builds the
+phrase for step 3.
 
-**2. Install the plugin.**
+**2. Install the plugin.** Needs Node.js 22.5 or newer; **restart the agent
+session after installing**, otherwise the agent does not see the journal.
 
-*Claude Code — two commands* (installs the MCP server *and* the skill):
+*Claude Code — two commands* (installs the MCP server *and* the skills):
 
 ```bash
 claude plugin marketplace add https://github.com/actari/actari-mcp
@@ -61,18 +62,19 @@ npx skills add actari/actari-mcp
 { "mcpServers": { "actari": { "command": "npx", "args": ["-y", "actari-mcp"] } } }
 ```
 
-**3. Connect to the cloud.** Tell the agent: "Connect actari: address
-`<your cloud address>`, token `act_...`". It calls `connect { "token": "act_..." }`
-(see [Connect to the cloud](#connect-to-the-cloud-optional)).
+**3. Give the agent one phrase** from the "Start" screen, in the repository
+folder: "Connect actari: address `<your cloud address>`, token `act_...`.
+Register this repository, collect the project passport and check my last
+commit." The agent connects, registers the project, collects the
+[project passport](#project-passport) and asks **one question**: "Send this
+passport to the cloud and check commit `<hash>` `<subject>`?" Nothing leaves
+the machine before your "yes".
 
-**4. Register the project.** In the repository folder tell the agent:
-"Register this project in actari". Without a registered project the journal
-refuses every task.
-
-**5. Run the first feature.** Follow
-[First feature in 10 minutes](#first-feature-in-10-minutes): one sentence to
-the agent, one "ok", and you watch the feature go from the board to
-"accepted" and "shipped".
+**4. Get the reviewer's verdict.** After "yes" the passport goes to the cloud
+and a separate reviewer checks the commit: it runs the commands itself and
+returns a verdict with the list of what it ran and what it could not verify.
+Instead of "check my last commit" you can say "do the task: ..." — the same
+cycle on new work.
 
 Optionally, pin the journal at the project level — copy this into your
 `AGENTS.md` / `CLAUDE.md`:
@@ -83,10 +85,25 @@ Delegated work is recorded in the `actari` MCP journal: `draft_task` →
 `get_policy { project }` and are echoed in the tool descriptions.
 ```
 
+## Project passport
+
+`collect_passport { root_path, commits? }` is a read-only snapshot of a
+repository: stack (`package.json` and other manifests), `## Checks` (commands
+found in the manifests), `## Rules` (excerpts of `CLAUDE.md`, `AGENTS.md`,
+`.cursorrules` and similar, up to 80 lines each), and `## Recent work` from
+`git log`. It never opens `.env*`, keys or secrets, never writes to the
+repository, and returns `last_commit`. The agent shows it and, after your
+"yes", saves it with `record_artifact { kind: "doc", title: "passport:
+<project>" }`; the same title again is a new version of the same record.
+
+To refresh it later say "update the project passport" or run the
+`passport` prompt: collect, show, one question, save.
+
 ## First feature in 10 minutes
 
-Prerequisites: steps 1-4 of [Quick start](#quick-start) (cloud workspace and
-token, plugin installed, cloud connected, project registered). The `feature`
+Prerequisites: [Quick start](#quick-start) (cloud workspace, plugin installed
+and the session restarted, cloud connected and project registered by the first
+phrase). The `feature`
 skill drives everything below; in Claude Code it is `actari:feature`. Without
 the cloud the same cycle runs in the local journal.
 

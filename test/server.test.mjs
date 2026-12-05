@@ -84,7 +84,7 @@ test("handshake: initialize, tools, prompts, instructions", async (t) => {
 	assert.deepEqual(Object.keys(init.capabilities).sort(), ["prompts", "tools"]);
 
 	const tools = (await c.call("tools/list")).result.tools.map((x) => x.name);
-	assert.equal(tools.length, 37);
+	assert.equal(tools.length, 38);
 	for (const name of [
 		"search_precedents",
 		"draft_task",
@@ -116,7 +116,7 @@ test("handshake: initialize, tools, prompts, instructions", async (t) => {
 	const prompts = (await c.call("prompts/list")).result.prompts;
 	assert.deepEqual(
 		prompts.map((p) => p.name),
-		["tasks", "bootstrap"],
+		["passport", "tasks", "bootstrap"],
 	);
 	const got = (await c.call("prompts/get", { name: "tasks", arguments: { filter: "dom-pro" } }))
 		.result;

@@ -65,7 +65,7 @@ test("скилл feature: frontmatter, шаги цикла, приёмка не 
 	assert.match(frontmatter[1], /^description: .+/m);
 	assert.ok(frontmatter[1].includes("do it through actari"), "триггер en");
 	assert.ok(frontmatter[1].includes("сделай через actari"), "триггер ru");
-	assert.ok(text.split("\n").length <= 250, "скилл не длиннее 250 строк");
+	assert.ok(text.split("\n").length <= 290, "скилл не длиннее 290 строк");
 
 	const headings = [
 		"## When to use",
@@ -134,7 +134,7 @@ test("скилл feature: токены AI через log_usage", () => {
 	const acceptance = section(text, "## 5. Acceptance");
 	assert.ok(acceptance.includes("log_usage"), "в приёмке есть log_usage");
 	assert.ok(acceptance.includes("acceptance"), "в приёмке есть роль acceptance");
-	assert.ok(text.split("\n").length <= 250, "скилл не длиннее 250 строк");
+	assert.ok(text.split("\n").length <= 290, "скилл не длиннее 290 строк");
 });
 
 test("скилл actari и README описывают log_usage", () => {
@@ -221,7 +221,7 @@ test("скилл feature: шаг «3b. Architecture» между облаком 
 		/3b|architect questions/,
 		"шаг 2 не называет остановку на вопросах архитектора",
 	);
-	assert.ok(text.split("\n").length <= 250, "скилл не длиннее 250 строк");
+	assert.ok(text.split("\n").length <= 290, "скилл не длиннее 290 строк");
 
 	const acceptance = section(text, "## 5. Acceptance");
 	for (const needle of ["architecture_check", "architecture:", "adr:<id>", "блокирует"]) {
@@ -252,5 +252,77 @@ test("скилл feature: шаг «Documentation» перед сводкой и 
 	for (const needle of ["content/docs", "Документация:", "не нужна"]) {
 		assert.ok(step.includes(needle), `в «5b. Documentation» есть ${needle}`);
 	}
-	assert.ok(text.split("\n").length <= 250, "скилл не длиннее 250 строк");
+	assert.ok(text.split("\n").length <= 290, "скилл не длиннее 290 строк");
+});
+
+test("скилл actari: «First run phrase», паспорт, «что сделано»", () => {
+	const text = readFileSync(join(ROOT, "skills", "actari", "SKILL.md"), "utf8");
+	const part = section(text, "## First run phrase");
+	for (const needle of [
+		"Подключи actari",
+		"restart",
+		"connect",
+		"resolve_project",
+		"register_project",
+		"collect_passport",
+		"Send this passport to the cloud and check commit",
+		"and do the task:",
+		"ONE question",
+		"passport: <project>",
+		"actari:feature",
+		"no commits",
+		"update the project passport",
+		"what was done in the project",
+		"list_tasks",
+		"acceptance:",
+	]) {
+		assert.ok(part.includes(needle), `в «First run phrase» есть ${needle}`);
+	}
+	assert.ok(
+		text.search(/^## First run phrase$/m) < text.search(/^## Statuses$/m),
+		"раздел стоит раньше Statuses",
+	);
+});
+
+test("скилл feature: «Check what's done» и пустая задача", () => {
+	const text = readFileSync(join(ROOT, "skills", "feature", "SKILL.md"), "utf8");
+	const part = section(text, "## 8. Check what's done");
+	for (const needle of [
+		"Check done work: <short hash> <subject>",
+		"Check of done work: commit",
+		"## Checks",
+		"checks:",
+		"- ran: <command> → <result>",
+		"- not verified: <what>",
+		"nothing to run",
+		"Files are not changed",
+		"acceptance: <task_id>",
+		"one small improvement",
+	]) {
+		assert.ok(part.includes(needle), `в «Check what's done» есть ${needle}`);
+	}
+	assert.ok(
+		section(text, "## 5. Acceptance").includes("checks:"),
+		"форма вердикта в приёмке содержит checks:",
+	);
+	assert.ok(text.split("\n").length <= 290, "скилл не длиннее 290 строк");
+});
+
+test("README: четыре шага, Node 22.5, перезапуск, паспорт и промпт passport", () => {
+	const text = readFileSync(join(ROOT, "README.md"), "utf8");
+	const quick = section(text, "## Quick start");
+	for (const n of ["1.", "2.", "3.", "4."]) {
+		assert.ok(quick.includes(`**${n} `), `в Quick start есть шаг ${n}`);
+	}
+	assert.ok(!quick.includes("**5. "), "шагов не пять");
+	assert.ok(quick.includes("22.5"));
+	assert.match(quick, /restart/i);
+	assert.ok(quick.includes("passport"));
+	assert.match(text, /^## Project passport$/m);
+	assert.ok(section(text, "## Project passport").includes("`passport` prompt"));
+});
+
+test("версия 0.29.0 во всех манифестах", () => {
+	const read = (...parts) => JSON.parse(readFileSync(join(ROOT, ...parts), "utf8"));
+	assert.equal(read("package.json").version, "0.29.0");
 });

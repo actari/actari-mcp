@@ -46,6 +46,52 @@ If the journal answers that a project is not registered, go back to step 1.
 If the cloud shows nothing while the person belongs to several workspaces,
 bind the project with `sync_scope`.
 
+## First run phrase
+
+A person pastes one phrase from the cloud's "Start" screen, in Russian or
+English, beginning "Подключи actari: адрес <url>, токен act_..." ("Connect
+actari: address <url>, token act_..."), followed by "register this
+repository, collect the project passport" and either "check my last commit"
+or "do the task: <text>". Do exactly this, in order, with **ONE question** to
+the person in the whole run:
+
+1. **Is the journal visible?** Say in one line whether you have the `actari`
+   tools. If not, tell the person: "restart the agent session after installing
+   the plugin" (the plugin needs Node.js >= 22.5), and stop. Do not try to
+   work around a missing server.
+2. `connect { token }` (the address is in the phrase; pass it as the url argument
+   when it is not the default cloud). Say whether it connected.
+3. `resolve_project { path }`; if nothing comes back, `register_project
+   { name, root_path }` for the current repository.
+4. `collect_passport { root_path }` — read-only; it never opens `.env*`, keys
+   or secrets and writes nothing to the repository.
+5. Show the passport briefly (stack, checks, rules, recent commits) and ask
+   the **ONE question**: "Send this passport to the cloud and check commit
+   <hash> <subject>?" (the hash and subject are `last_commit`). For the task
+   variant ask "Send this passport to the cloud and do the task: <the task,
+   with 2-3 criteria checkable by a command from the passport>?". Write
+   nothing before the answer. A task phrase with no text means: propose one
+   small improvement.
+6. After "yes": `record_artifact { project, kind: "doc", title: "passport: <project>",
+   body }` with the passport, then continue with `actari:feature`
+   — "Check what's done" for the check variant, the intent for the task
+   variant (the "yes" already confirms the intent: do not ask again).
+
+If the repository has no commits (`collect_passport` has no `last_commit`),
+do not invent one: offer the second variant — one small improvement, checked
+by a command from the passport.
+
+**Update the passport.** On "update the project passport" / "обнови паспорт
+проекта": run the `passport` prompt (collect, show, one question, and after
+"yes" `record_artifact` with the same title — a new version of the same
+record, never a second one).
+
+**What was done.** On "what was done in the project?" / "что сделано в
+проекте?" answer from the journal, not from memory: `list_tasks { project,
+status: "ACCEPTED" }`, `search_precedents { query }` and the `acceptance:
+<task_id>` artifacts. Name the accepted tasks, what proved them (the verdict's
+checks) and what is not verified. Say plainly if nothing is accepted yet.
+
 ## Statuses
 
 ```
@@ -83,13 +129,15 @@ that is the **project's policy**, data the server reads from `policy.json`
 | Release | `record_release` (not tied to a task — records what shipped to prod; pass `notes` with a human title and a one-line "what's new" per item — the cloud builds the Telegram release message from them) |
 | Overview | `get_task`, `list_tasks`, `link_tasks` |
 | Policy | `get_policy`, `set_policy` |
+| Passport | `collect_passport` (read-only repository snapshot; recorded as `doc` "passport: <project>") |
 | Cloud (optional) | `connect`, `sync_scope`, `sync`, `inbox`, `take`, `intent_status`, `release_intent`, `publish_intent` |
 | Architecture (cloud) | `architecture_review` (review of a feature or a draft text against the system map and valid ADRs), `architecture_check` (valid ADRs of a task's touched elements for acceptance) |
 | Time (cloud only) | `log_time` (log hours on a cloud task as the token owner; never writes locally) |
 | Usage | `log_usage` (AI tokens spent on a task, by role `executor` / `acceptance`; local journal, any status except DRAFT) |
 
 Prompts: `tasks` (show the journal), `bootstrap` (create the artifact the
-policy requires before drafting, if any).
+policy requires before drafting, if any), `passport` (collect, show and save
+the project passport).
 
 ## Architecture
 
