@@ -1,6 +1,6 @@
 ---
 name: actari
-description: Use when recording delegated work in the actari journal (MCP server) — drafting tasks, delegating, reporting, accepting — and when you need the rules that apply to a project (get_policy). Teaches the protocol, not a methodology.
+description: Use when a person pastes the first-run phrase "Подключи actari: адрес …, токен …" / "Connect actari: address …, token …" (follow "First run phrase" exactly), when recording delegated work in the actari journal (MCP server) — drafting tasks, delegating, reporting, accepting — and when you need the rules that apply to a project (get_policy). Teaches the protocol, not a methodology.
 ---
 
 # Actari — the journal protocol
@@ -53,7 +53,7 @@ English, beginning "Подключи actari: адрес <url>, токен act_..
 actari: address <url>, token act_..."), followed by "register this
 repository, collect the project passport" and either "check my last commit"
 or "do the task: <text>". Do exactly this, in order, with **ONE question** to
-the person in the whole run:
+the person in the whole run. Answer in the language of the phrase:
 
 1. **Is the journal visible?** Say in one line whether you have the `actari`
    tools. If not, tell the person: "restart the agent session after installing

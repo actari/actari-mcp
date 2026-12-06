@@ -38,6 +38,9 @@ test("tools/list: handoff_feature на русском, project обязател�
 	});
 	assert.match(init.result.instructions, /handoff_feature/);
 	assert.match(init.result.instructions, /record_release/);
+	assert.match(init.result.instructions, /Подключи actari: адрес/);
+	assert.match(init.result.instructions, /First run phrase/);
+	assert.match(init.result.instructions, /ОДИН вопрос/);
 });
 
 test("slug: тело с workspaceId, project, slug, note; текст «Фича сдана»", async (t) => {
