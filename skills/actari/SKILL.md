@@ -1,6 +1,6 @@
 ---
 name: actari
-description: Use when a person pastes the first-run phrase "Подключи actari: адрес …, токен …" / "Connect actari: address …, token …" (follow "First run phrase" exactly), when asked "что сделано в проекте?" / "what was done in the project?" (answer from the journal, see "What was done"), when recording delegated work in the actari journal (MCP server) — drafting tasks, delegating, reporting, accepting — and when you need the rules that apply to a project (get_policy). Teaches the protocol, not a methodology.
+description: Use when a person pastes the first-run phrase "Подключи actari: адрес …, токен …" / "Connect actari: address …, token …" (follow "First run phrase" exactly), when asked "что сделано в проекте?" / "what was done in the project?" (answer from the journal, see "What was done"), on "обнови паспорт проекта" / "update the project passport" and "зарегистрируй этот проект в actari" / "register this project in actari", when recording delegated work in the actari journal (MCP server) — drafting tasks, delegating, reporting, accepting — and when you need the rules that apply to a project (get_policy). Teaches the protocol, not a methodology.
 ---
 
 # Actari — the journal protocol

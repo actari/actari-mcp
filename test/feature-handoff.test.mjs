@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WS, mcpEnv, startIntentCloud, startMcp } from "./support/intent-cloud.mjs";
+import { AGENT_PHRASES } from "../agent-phrases.mjs";
 
 const tmpDir = () => mkdtempSync(join(tmpdir(), "actari-feature-handoff-"));
 
@@ -41,6 +42,9 @@ test("tools/list: handoff_feature на русском, project обязател�
 	assert.match(init.result.instructions, /Подключи actari: адрес/);
 	assert.match(init.result.instructions, /First run phrase/);
 	assert.match(init.result.instructions, /ОДИН вопрос/);
+	for (const p of AGENT_PHRASES) {
+		assert.ok(init.result.instructions.includes(p.ru), `initialize несёт фразу ${p.id}`);
+	}
 	assert.match(init.result.instructions, /Что сделано в проекте\?/);
 	assert.match(init.result.instructions, /list_tasks \{ project, status: "ACCEPTED" \}/);
 });

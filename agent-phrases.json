@@ -1,0 +1,45 @@
+{
+	"$comment": "Фразы, которые облако (экраны, справка) велит человеку отдать агенту. Единый источник: инструкции сервера собираются отсюда, веб берёт текст отсюда же, тесты проверяют описание скилла и раздел. «…» — место для подстановки. Новая фраза для агента — сначала сюда.",
+	"phrases": [
+		{
+			"id": "first-run",
+			"ru": "Подключи actari: адрес …, токен …",
+			"en": "Connect actari: address …, token …",
+			"skill": "actari",
+			"section": "First run phrase",
+			"route": "connect → resolve_project / register_project → collect_passport → паспорт и ОДИН вопрос, до ответа ничего не записывать; после «да» — record_artifact «passport: <project>» и скилл actari:feature («Check what's done» для коммита, намерение для задачи). Отвечай на языке фразы."
+		},
+		{
+			"id": "what-done",
+			"ru": "Что сделано в проекте?",
+			"en": "What was done in the project?",
+			"skill": "actari",
+			"section": "What was done",
+			"route": "отвечай из журнала, не по git и не по памяти: resolve_project по текущей папке → list_tasks { project, status: \"ACCEPTED\" } и артефакты «acceptance: <task_id>»; назови принятые задачи, чем подтверждены, их число и что не проверено, потом коммиты отдельно — закоммиченное не равно принятому."
+		},
+		{
+			"id": "do-task",
+			"ru": "Сделай через actari: …",
+			"en": "Do it through actari: …",
+			"skill": "feature",
+			"section": "When to use",
+			"route": "фича с шага 1: проект → намерение с критериями → задачи в журнале → исполнитель → приёмка не автором → accept; код не трогать, пока задача не записана."
+		},
+		{
+			"id": "update-passport",
+			"ru": "Обнови паспорт проекта",
+			"en": "Update the project passport",
+			"skill": "actari",
+			"section": "Update the passport",
+			"route": "промпт passport: collect_passport → показать → один вопрос → после «да» record_artifact с тем же title «passport: <project>» (новая версия, не вторая запись)."
+		},
+		{
+			"id": "register-project",
+			"ru": "Зарегистрируй этот проект в actari",
+			"en": "Register this project in actari",
+			"skill": "actari",
+			"section": "Register the project first",
+			"route": "resolve_project { path } по текущей папке; ничего не нашлось — register_project { name, root_path } для текущего репозитория."
+		}
+	]
+}
