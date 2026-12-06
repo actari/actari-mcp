@@ -287,7 +287,13 @@ test("скилл actari: «First run phrase», паспорт, «что сдел
 test("скилл actari: описание ведёт к нему по фразе первого запуска", () => {
 	const text = readFileSync(join(ROOT, "skills", "actari", "SKILL.md"), "utf8");
 	const description = text.match(/^description: (.+)$/m)?.[1] ?? "";
-	for (const needle of ["Подключи actari", "Connect actari", "First run phrase"]) {
+	for (const needle of [
+		"Подключи actari",
+		"Connect actari",
+		"First run phrase",
+		"что сделано в проекте?",
+		"what was done in the project?",
+	]) {
 		assert.ok(description.includes(needle), `в description есть ${needle}`);
 	}
 	assert.ok(
@@ -334,7 +340,7 @@ test("README: четыре шага, Node 22.5, перезапуск, паспо
 	assert.ok(section(text, "## Project passport").includes("`passport` prompt"));
 });
 
-test("версия 0.29.1 во всех манифестах", () => {
+test("версия 0.29.2 во всех манифестах", () => {
 	const read = (...parts) => JSON.parse(readFileSync(join(ROOT, ...parts), "utf8"));
-	assert.equal(read("package.json").version, "0.29.1");
+	assert.equal(read("package.json").version, "0.29.2");
 });

@@ -41,6 +41,8 @@ test("tools/list: handoff_feature на русском, project обязател�
 	assert.match(init.result.instructions, /Подключи actari: адрес/);
 	assert.match(init.result.instructions, /First run phrase/);
 	assert.match(init.result.instructions, /ОДИН вопрос/);
+	assert.match(init.result.instructions, /Что сделано в проекте\?/);
+	assert.match(init.result.instructions, /list_tasks \{ project, status: "ACCEPTED" \}/);
 });
 
 test("slug: тело с workspaceId, project, slug, note; текст «Фича сдана»", async (t) => {
