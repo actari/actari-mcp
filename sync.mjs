@@ -542,7 +542,13 @@ function persistScope({ dbPath, env, projects, key, log }) {
 //   workspaces: [{id, slug, pushed, lastSeq, error?}]} либо {error} — без
 // исключений наружу. Базу открывает read-only: пушер — транспорт, журнал он
 // не меняет никогда.
-export async function pushToTarget({ dbPath, target: config, env = process.env, log = () => {} }) {
+export async function pushToTarget({
+	dbPath,
+	target: config,
+	env = process.env,
+	log = () => {},
+	canSend,
+}) {
 	if (!config) return { pushed: 0, disabled: true };
 	if (!config.url || !config.token || !config.journalId) {
 		return { error: "конфиг синка неполный: нужны url, token и journalId" };
@@ -560,6 +566,7 @@ export async function pushToTarget({ dbPath, target: config, env = process.env, 
 		const cursorHeaders = { ...headers, "cache-control": "no-store", pragma: "no-cache" };
 		const cursorUrl = new URL(syncUrlFromBase(config.url));
 		cursorUrl.searchParams.set("journalId", config.journalId);
+		if (canSend && !canSend(config)) return { pushed: 0, disabled: true };
 		const cursorRes = await fetch(cursorUrl, { headers: cursorHeaders });
 		if (!cursorRes.ok) {
 			return { error: `GET курсора: HTTP ${cursorRes.status}` };
@@ -665,6 +672,15 @@ export async function pushToTarget({ dbPath, target: config, env = process.env, 
 			const warnings = [];
 			for (let i = 0; i < rows.length; i += BATCH_SIZE) {
 				const batch = rows.slice(i, i + BATCH_SIZE);
+				// Не пропускаем отдельные события с продвижением курсора за них.
+				// Следующая отправка пересчитает область и выберет события заново.
+				if (
+					canSend &&
+					!canSend(config, { workspaceId: ws.id, workspaceCount: workspaces.length, events: batch })
+				) {
+					wsError = "цель или область синка изменилась";
+					break;
+				}
 				const res = await fetch(syncUrlFromBase(config.url), {
 					method: "POST",
 					headers,
@@ -745,7 +761,16 @@ function normalizeTargetList(input) {
 //    journalId, workspaces, pushed, lastSeq, error}]}
 // error верхнего уровня появляется, только если НИ ОДНА цель не отработала:
 // иначе «ошибка» соврала бы про доехавшие цели (их видно в targets).
-export async function pushJournal({ dbPath, config, targets, env = process.env, log = () => {} }) {
+// Авто-пуш передаёт синхронную проверку canSend перед каждым GET и POST.
+// Явно переданные цели без этой проверки не зависят от локального sync.json.
+export async function pushJournal({
+	dbPath,
+	config,
+	targets,
+	env = process.env,
+	log = () => {},
+	canSend,
+}) {
 	const list = normalizeTargetList(targets ?? config);
 	if (list.length === 0) return { pushed: 0, disabled: true, targets: [] };
 
@@ -756,7 +781,7 @@ export async function pushJournal({ dbPath, config, targets, env = process.env, 
 		const targetLog = list.length > 1 ? (line) => log(`[${target.alias}] ${line}`) : log;
 		let result;
 		try {
-			result = await pushToTarget({ dbPath, target, env, log: targetLog });
+			result = await pushToTarget({ dbPath, target, env, log: targetLog, canSend });
 		} catch (err) {
 			result = { error: err instanceof Error ? err.message : String(err) };
 		}

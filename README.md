@@ -407,6 +407,86 @@ Sync is one-way: the journal is pushed up, the cloud never rewrites it. The
 cursor request is sent with `Cache-Control: no-store`, so a caching proxy in
 front of an on-premise instance cannot serve a stale cursor.
 
+## Результаты проверок в облаке
+
+При подключённом облаке участник с правом комментировать и токеном WRITE может добавить проверку. Токен READ позволяет читать доступные карточки. Если настроены несколько облаков, добавьте в каждый вызов `target` с именем подключения.
+
+Пример аргументов `record_check_result` для задачи или недочёта. Замените `task_id` на облачный идентификатор карточки. Для фичи используйте вместо него `feature_id`. Для каждого нового прогона создайте уникальный `submission_key`. При обрыве соединения повторите тот же вызов с прежним ключом.
+
+```json
+{
+  "task_id": "task-id",
+  "submission_key": "3d3b6881-41c7-498d-b9ad-849494cf5709",
+  "title": "Регистрация по приглашению",
+  "outcome": "PASSED",
+  "build": "128",
+  "blocks": [{ "type": "text", "text": "При ширине 390 px кнопка видна целиком." }]
+}
+```
+
+Итог — `PASSED`, `FAILED` или `BLOCKED`. Текст обязателен. Между пояснениями в `blocks` можно вставить несколько блоков `{"type":"image","base64":"…"}` с байтами PNG, JPEG или WebP в base64 без префикса, пути или URL. Предел — 5 МиБ на снимок и 10 МиБ в сумме. По желанию укажите `environment`, `build` и `test_plan_item_id`. Ссылка на кейс не меняет его отметки.
+
+Ответ содержит `id` и `url` проверки. Передайте тот же `task_id` или `feature_id` в `list_check_results` для чтения всей истории. Для одной записи вызовите `get_check_result` с `{"result_id":"id-проверки"}`. Ссылки на снимки открываются после входа в Actari с доступом к карточке.
+
+## Раунды перепроверки недочёта
+
+У тестировщика и агента один открытый раунд. Для записи нужны токен WRITE и права его владельца на действие. Для чтения достаточно READ и доступа к карточке. Если подключено несколько облаков, укажите в каждом вызове один и тот же `target`.
+
+В примерах замените `task-id` на идентификатор из адреса после `/bugs/`. Для каждой новой операции записи создавайте уникальный `submission_key`. Если ответ потерялся, повторите тот же запрос с тем же ключом. При `CONFLICT` перечитайте историю и сверьте правки.
+
+**Начать или продолжить.** Вызовите `get_bug_test_rounds` с `{"task_id":"task-id"}`. В ответе `rounds` идут от новых к старым. Если первый раунд открыт (`closedAt` равен `null`), передайте его `id` в `continue_bug_test_round`.
+
+```json
+{"task_id":"task-id","round_id":"round-id"}
+```
+
+Если исправление готово, передайте его на проверку из карточки или вызовите `transition_bug` с `{"task_id":"task-id","action":"handoff","submission_key":"send-1"}`. Другие действия этого инструмента — `work` для начала работы и `reopen` для переоткрытия закрытого недочёта. Когда карточка на проверке и открытой попытки нет, вызовите `start_bug_test_round`.
+
+```json
+{"task_id":"task-id","mode":"PLAN","environment":"Chromium","build":"128","submission_key":"start-1"}
+```
+
+Для проверки без плана укажите `"mode":"QUICK"`. Тогда в ответе будет ровно один кейс. Для повтора после блокировки передайте также `round_id` заблокированной попытки. Изменить сборку и окружение можно через `update_bug_test_round` с `task_id`, `round_id`, `version`, `submission_key` и полями `build` или `environment`. Режим `mode` меняйте отдельным вызовом. Если получили `CONFIRM`, запросите подтверждение человека перед передачей `"confirm":true`.
+
+**Отметить результат.** Выберите кейс из `rounds[0].cases`. Для `mark_bug_test_case` возьмите `round_id` из раунда, а `case_id` и `case_version` из `id` и `version` самого кейса. Подставьте актуальные значения.
+
+```json
+{
+  "task_id": "task-id",
+  "round_id": "round-id",
+  "case_id": "case-id",
+  "case_version": 0,
+  "status": "FAILED",
+  "blocks": [{"type":"text","text":"При ширине 360 пикселей правая часть кнопки обрезана."}],
+  "submission_key": "mark-1"
+}
+```
+
+Допустимы `PASSED`, `FAILED`, `BLOCKED`, `UNCHECKED`. Для каждого провала и блокировки перед завершением нужен текст у соответствующего кейса. Его можно добавить позже через `comment_bug_test_round`. Без `case_id` получится общий комментарий к раунду.
+
+```json
+{
+  "task_id": "task-id",
+  "round_id": "round-id",
+  "case_id": "case-id",
+  "blocks": [
+    {"type":"text","text":"Вид формы при увеличении текста."},
+    {"type":"image","base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","width":320}
+  ],
+  "submission_key": "comment-1"
+}
+```
+
+Замените тестовый PNG своим снимком. Блоки сохраняются по порядку, ширина указывается в пикселях. Для оригинала вызовите `get_bug_test_round_image` с `{"task_id":"task-id","image_id":"image-id"}`, подставив `imageId` из сохранённого блока.
+
+**Завершить.** Проверьте результаты, затем передайте в `finish_bug_test_round` текущую версию раунда из `rounds[0].version`.
+
+```json
+{"task_id":"task-id","round_id":"round-id","version":2,"submission_key":"finish-1"}
+```
+
+Провал вернёт тот же недочёт на доработку. Блокировка без провалов позволит повторить проверку позже. Только успех всех кейсов закроет недочёт. Разовое наблюдение через `record_check_result` не меняет раунд.
+
 ## Policies
 
 The server records; a **policy** decides the rules. A policy is a small JSON

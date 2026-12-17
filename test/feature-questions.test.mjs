@@ -245,6 +245,16 @@ test("answer_question: 404 — reason от облака", async (t) => {
 	assert.match(res.text, /Фича demo\/brief-one не найдена/);
 });
 
+test("answer_question: 403 — агент получает причину отказа в комментарии", async (t) => {
+	const { c } = await setup(t, {
+		cloudOptions: { answerStatus: 403, answerBody: { reason: "Нет права комментировать фичи" } },
+	});
+	const res = await c.tool("answer_question", ANSWER_ARGS);
+	assert.equal(res.ok, false, res.text);
+	assert.match(res.text, /Нет права комментировать фичи/);
+	assert.doesNotMatch(res.text, /нет доступа к пространству/);
+});
+
 test("answer_question: 403 — нет членства в пространстве", async (t) => {
 	const { c } = await setup(t, {
 		cloudOptions: { answerStatus: 403, answerBody: { error: "Not a member of this workspace" } },

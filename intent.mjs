@@ -4,6 +4,8 @@
 // меняется), решения «пропустить / отказать» и тексты для агента.
 // Облако не пишет в журнал — отказывает локальный сервер, узнав решение человека.
 
+import { createHash } from "node:crypto";
+
 import { normalizeBaseUrl } from "./sync.mjs";
 
 export const INTENTS_PATH = "/api/mcp/intents";
@@ -259,12 +261,12 @@ export function formatInboxItem(item, projects) {
 	const project = projects.length === 0 ? "не привязан (sync_scope)" : projects.join(" | ");
 	return (
 		`- ${item.id}${priority} ${item.title} — ${owner} · ${criteria}\n` +
-		`  фича: ${item.feature?.title ?? "?"} · пространство: ${item.workspace?.slug ?? "?"} · проект журнала: ${project}`
+		`  фича: ${item.feature?.title ?? "без фичи"} · пространство: ${item.workspace?.slug ?? "?"} · проект журнала: ${project}`
 	);
 }
 
 export function formatTakeContext({ alreadyTaken, context }, projects) {
-	const feature = context.feature ?? {};
+	const feature = context.feature;
 	const slug = context.workspace?.slug ?? "?";
 	const criteria = criteriaLines(context.acceptanceCriteria);
 	const projectLine =
@@ -287,9 +289,13 @@ export function formatTakeContext({ alreadyTaken, context }, projects) {
 		...(context.assignee ? [`Исполнитель: ${personName(context.assignee, "?")}`] : []),
 		projectLine,
 		"",
-		`## Контекст фичи: ${feature.title ?? "?"}`,
-		feature.description ?? "(описание фичи отсутствует)",
-		...(feature.clarifications ? ["", `Уточнения: ${feature.clarifications}`] : []),
+		...(feature
+			? [
+					`## Контекст фичи: ${feature.title}`,
+					feature.description ?? "(описание фичи отсутствует)",
+					...(feature.clarifications ? ["", `Уточнения: ${feature.clarifications}`] : []),
+				]
+			: ["Фича не привязана."]),
 		"",
 		`## Намерение: ${context.title}`,
 		context.description ?? "(описания нет — уточни постановку сам)",
@@ -383,7 +389,9 @@ export function formatIntentStatus(view, { seen = null, cachedAt = null } = {}) 
 			`Ручное решение: ${view.override.kind === "DONE_MANUAL" ? "сделано вручную" : "отменено"} — ${byLine(view.override)}`,
 		);
 	}
-	lines.push(`Пространство: ${view.workspace?.slug ?? "?"} · фича: ${view.feature?.title ?? "?"}`);
+	lines.push(
+		`Пространство: ${view.workspace?.slug ?? "?"} · фича: ${view.feature?.title ?? "без фичи"}`,
+	);
 	const taker = view.takenBy
 		? `${personName(view.takenBy, "?")}${view.isMine ? " (это ты)" : ""}`
 		: "никто";
@@ -406,6 +414,8 @@ export function formatIntentStatus(view, { seen = null, cachedAt = null } = {}) 
 	return lines.join("\n");
 }
 
+const OWNERSHIP_LOST = "намерение больше не твоё";
+
 export function describeIntentChange(view, previous) {
 	if (previous && previous.intentUpdatedAt === view.intentUpdatedAt) return null;
 	const parts = [];
@@ -414,7 +424,7 @@ export function describeIntentChange(view, previous) {
 			`${INTERVENTION_LABELS[view.lastIntervention.kind] ?? view.lastIntervention.kind} — ${byLine(view.lastIntervention)}`,
 		);
 	}
-	if (previous?.isMine && !view.isMine) parts.push("намерение больше не твоё");
+	if (previous?.isMine && !view.isMine) parts.push(OWNERSHIP_LOST);
 	if (previous && view.criteriaVersion > previous.criteriaVersion) {
 		parts.push(
 			`критерии изменились (версия ${view.criteriaVersion}) — intent_status покажет разницу`,
@@ -450,9 +460,10 @@ export function intentReleaseUrlFromBase(base, intentId) {
 	return `${intentUrlFromBase(base, intentId)}/release`;
 }
 
-export function intentChangesUrlFromBase(base, since) {
+export function intentChangesUrlFromBase(base, since, cursor) {
 	const url = new URL(`${normalizeBaseUrl(base)}${INTENTS_PATH}/changes`);
 	url.searchParams.set("since", since);
+	if (cursor) url.searchParams.set("cursor", cursor);
 	return url.toString();
 }
 
@@ -553,10 +564,10 @@ export async function fetchIntent({ target, intentTaskId, timeoutMs = INTENT_TIM
 	return { kind: "unavailable", error: `HTTP ${res.status}` };
 }
 
-export async function fetchIntentChanges({ target, since, timeoutMs = INTENT_TIMEOUT_MS }) {
+export async function fetchIntentChanges({ target, since, cursor, timeoutMs = INTENT_TIMEOUT_MS }) {
 	let res;
 	try {
-		res = await fetch(intentChangesUrlFromBase(target.url, since), {
+		res = await fetch(intentChangesUrlFromBase(target.url, since, cursor), {
 			headers: authHeaders(target),
 			signal: AbortSignal.timeout(timeoutMs),
 		});
@@ -565,8 +576,16 @@ export async function fetchIntentChanges({ target, since, timeoutMs = INTENT_TIM
 	}
 	const body = await readJson(res);
 	if (res.ok && Array.isArray(body?.items)) {
-		return { kind: "ok", items: body.items, serverTime: body.serverTime };
+		const { items, serverTime, nextCursor } = body;
+		if (
+			nextCursor != null &&
+			(typeof nextCursor !== "string" || !nextCursor || nextCursor === cursor)
+		) {
+			return { kind: "unavailable", error: "Invalid changes cursor" };
+		}
+		return { kind: "ok", items, serverTime, nextCursor };
 	}
+	if (res.status === 400 && cursor) return { kind: "invalid_cursor" };
 	if (res.status === 404) return { kind: "unsupported" };
 	return { kind: "unavailable", error: `HTTP ${res.status}` };
 }
@@ -622,7 +641,8 @@ export async function postIntentPublish({ target, body, timeoutMs = INTENT_TIMEO
 
 // Вопросы AI-продакта по фиче (спека 2026-10-20 feature-questions §4). 404 с
 // error «Feature not found» — фичи с ключом (project, slug) нет; любой другой
-// 404 — старое облако без маршрута. 409 — отказ с reason (вопрос снят / чужой).
+// 404 — старое облако без маршрута. 403 может содержать причину отказа в доступе.
+// 409 — отказ с reason (вопрос снят / чужой).
 const FEATURE_NOT_FOUND = "Feature not found";
 
 function classifyFeatureQuestionsResponse(res, payload, isOk) {
@@ -633,7 +653,12 @@ function classifyFeatureQuestionsResponse(res, payload, isOk) {
 			? { kind: "not_found", reason: typeof payload?.reason === "string" ? payload.reason : null }
 			: { kind: "unsupported" };
 	}
-	if (res.status === 403) return { kind: "forbidden" };
+	if (res.status === 403) {
+		return {
+			kind: "forbidden",
+			reason: typeof payload?.reason === "string" ? payload.reason : null,
+		};
+	}
 	if (res.status === 400)
 		return { kind: "invalid", issues: Array.isArray(payload?.issues) ? payload.issues : [] };
 	return { kind: "unavailable", error: `HTTP ${res.status}` };
@@ -821,12 +846,6 @@ export async function postFeatureHandoff({ target, body, timeoutMs = INTENT_TIME
 	const payload = await readJson(res);
 	if (res.status === 409 && payload?.outcome === "blocked")
 		return { kind: "blocked", body: payload };
-	if (res.status === 403) {
-		return {
-			kind: "forbidden",
-			reason: typeof payload?.reason === "string" ? payload.reason : null,
-		};
-	}
 	if (res.status === 409) {
 		return {
 			kind: "rejected",
@@ -997,13 +1016,17 @@ export function readIntentCache(db, intentTaskId) {
 	} catch {
 		view = null;
 	}
-	return { ...row, view };
+	return { ...row, target_url: changeCloudUrl(row.target_url), view };
 }
 
 // Последнее известное состояние пишется всегда; «увиденные» критерии — только
 // когда агент их действительно увидел (take, intent_status). Вставка без
 // markSeen: версия 0, критерии не сверены на этой машине.
-export function writeIntentView(db, { targetUrl, view, markSeen, now = new Date() }) {
+export function writeIntentView(
+	db,
+	{ target, targetUrl = target.url, view, markSeen, now = new Date() },
+) {
+	if (target) rememberChangeView(db, target, view);
 	const seenColumns = markSeen
 		? ", seen_criteria_version = excluded.seen_criteria_version, seen_criteria = excluded.seen_criteria"
 		: "";
@@ -1017,7 +1040,7 @@ export function writeIntentView(db, { targetUrl, view, markSeen, now = new Date(
 		   fetched_at = excluded.fetched_at${seenColumns}`,
 	).run(
 		view.id,
-		targetUrl,
+		changeCloudUrl(targetUrl),
 		view.workspace?.id ?? "",
 		JSON.stringify(view),
 		markSeen ? (view.criteriaVersion ?? 1) : 0,
@@ -1043,4 +1066,195 @@ export function writeIntentMeta(db, key, value) {
 	db.prepare(
 		"INSERT INTO intent_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 	).run(key, value);
+}
+
+// Как у сетевого запроса, в адрес входит и путь прокси. Повреждённый
+// старый конфиг не должен мешать запуску журнала и работе остальных целей.
+export function changeCloudUrl(url) {
+	try {
+		return normalizeBaseUrl(url);
+	} catch {
+		return url;
+	}
+}
+
+// Форматы прежних ключей в intent_meta. После адреса может быть
+// отпечаток токена и/или id намерения. Их всегда сохраняем без изменений.
+function canonicalChangeKey(key) {
+	const match =
+		/^(changes_since:)(.+)$/.exec(key) ??
+		/^(changes_feed:)(.+)(:[a-f0-9]{64}(?::notices|:view:.+)?)$/.exec(key) ??
+		/^(changes_legacy:)(.+)(:[^:]+)$/.exec(key);
+	if (!match) return key;
+	const [, prefix, url, suffix = ""] = match;
+	return prefix + changeCloudUrl(url) + suffix;
+}
+
+function mergeChangeMeta(key, current, old) {
+	if (current === null || current === old) return old;
+	if (key.startsWith("changes_since:"))
+		return Date.parse(current) < Date.parse(old) ? current : old;
+	const a = JSON.parse(current);
+	const b = JSON.parse(old);
+	if (Array.isArray(a) && Array.isArray(b)) return JSON.stringify([...new Set([...a, ...b])]);
+	if (!a?.since || !b?.since) {
+		return !a || Date.parse(b?.intentUpdatedAt) > Date.parse(a.intentUpdatedAt) ? old : current;
+	}
+	// Несовпадающие позиции непрозрачны. Безопаснее перечитать общее
+	// окно с ранней даты, чем потерять хвост одной из страниц.
+	return JSON.stringify({
+		since: Date.parse(a.since) < Date.parse(b.since) ? a.since : b.since,
+		cursor: null,
+	});
+}
+
+export function normalizeChangeKeys(db) {
+	const aliases = [];
+	for (const { key } of db
+		.prepare("SELECT key FROM intent_meta WHERE key GLOB 'changes_*'")
+		.iterate()) {
+		const canonical = canonicalChangeKey(key);
+		if (canonical !== key) aliases.push([key, canonical]);
+	}
+	if (!aliases.length) return;
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		for (const [old, key] of aliases) {
+			const row = db.prepare("DELETE FROM intent_meta WHERE key = ? RETURNING value").get(old);
+			if (row) writeIntentMeta(db, key, mergeChangeMeta(key, readIntentMeta(db, key), row.value));
+		}
+		db.exec("COMMIT");
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
+}
+
+// Один адрес может использоваться с разными личными токенами.
+export function changeFeedKey(target) {
+	const digest = createHash("sha256").update(target.token).digest("hex");
+	return `changes_feed:${changeCloudUrl(target.url)}:${digest}`;
+}
+
+// Общий кэш по id нужен журналу для автономной работы. Для опроса
+// isMine зависит от личного токена даже при одном адресе и времени.
+function changeSnapshot(view) {
+	if (!view) return null;
+	const { intentUpdatedAt, isMine, criteriaVersion, priority } = view;
+	return { intentUpdatedAt, isMine, criteriaVersion, priority };
+}
+
+function legacyViewKey(url, id) {
+	return `changes_legacy:${changeCloudUrl(url)}:${id}`;
+}
+
+function rememberChangeView(db, target, view) {
+	// До первого обновления сохраняем исходное состояние старого клиента
+	// один раз. Вторая цель не должна получить в качестве базы ответ первой.
+	const legacy = legacyViewKey(target.url, view.id);
+	if (readIntentMeta(db, legacy) === null) {
+		const cached = readIntentCache(db, view.id);
+		const original =
+			cached?.target_url === changeCloudUrl(target.url) ? changeSnapshot(cached.view) : null;
+		db.prepare("INSERT OR IGNORE INTO intent_meta(key, value) VALUES (?, ?)").run(
+			legacy,
+			JSON.stringify(original),
+		);
+	}
+	writeIntentMeta(
+		db,
+		`${changeFeedKey(target)}:view:${view.id}`,
+		JSON.stringify(changeSnapshot(view)),
+	);
+}
+
+function previousChangeView(db, key, cached) {
+	const id = cached.intent_task_id;
+	const previous =
+		readIntentMeta(db, `${key}:view:${id}`) ??
+		readIntentMeta(db, legacyViewKey(cached.target_url, id));
+	return previous === null ? cached.view : JSON.parse(previous);
+}
+
+export function nextChangePosition(result, since, pageSize) {
+	if (result.nextCursor) return { position: { since, cursor: result.nextCursor }, more: true };
+	// Только старое облако не присылает поле вовсе. У него нет способа
+	// отличить хвост одной метки времени от уже полученной страницы.
+	if (result.nextCursor === undefined && result.items.length >= pageSize) {
+		const last = Date.parse(result.items.at(-1)?.intentUpdatedAt);
+		if (last > Date.parse(since)) {
+			const time = last - 1 > Date.parse(since) ? last - 1 : last;
+			return { position: { since: new Date(time).toISOString(), cursor: null }, more: true };
+		}
+		return { position: { since, cursor: null }, more: false };
+	}
+	// Перекрытие на границе опросов. Повторы отсекает кэш по intentUpdatedAt.
+	const serverTime = Date.parse(result.serverTime);
+	return {
+		position: {
+			since: Number.isNaN(serverTime) ? since : new Date(serverTime - 1000).toISOString(),
+			cursor: null,
+		},
+		more: false,
+	};
+}
+
+// После перезапуска нужны и следующая позиция, и ещё не отданные агенту уведомления.
+export function saveChangePage(db, { key, stored, updated, target, items }) {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		if (readIntentMeta(db, key) !== stored) {
+			db.exec("ROLLBACK");
+			return false; // другой процесс за время HTTP-запроса уже обработал страницу
+		}
+		const lines = [];
+		for (const view of items) {
+			const cached = readIntentCache(db, view.id);
+			if (!cached || cached.target_url !== changeCloudUrl(target.url)) continue;
+			const previous = previousChangeView(db, key, cached);
+			if (Date.parse(previous?.intentUpdatedAt) >= Date.parse(view.intentUpdatedAt)) continue;
+			const line = describeIntentChange(view, previous);
+			if (line) lines.push(line);
+			if (Date.parse(cached.view?.intentUpdatedAt) >= Date.parse(view.intentUpdatedAt)) {
+				rememberChangeView(db, target, view);
+			} else {
+				writeIntentView(db, { target, view, markSeen: false });
+			}
+		}
+		if (lines.length) {
+			const noticeKey = `${key}:notices`;
+			const pending = JSON.parse(readIntentMeta(db, noticeKey) ?? "[]");
+			writeIntentMeta(db, noticeKey, JSON.stringify([...pending, ...lines]));
+		}
+		writeIntentMeta(db, key, updated);
+		db.exec("COMMIT");
+		return true;
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
+}
+
+export function drainChangeNotices(db, targets) {
+	const byUrl = new Map();
+	for (const target of targets) {
+		const key = `${changeFeedKey(target)}:notices`;
+		if (!readIntentMeta(db, key)) continue;
+		const row = db.prepare("DELETE FROM intent_meta WHERE key = ? RETURNING value").get(key);
+		if (!row) continue;
+		const base = changeCloudUrl(target.url);
+		if (!byUrl.has(base)) byUrl.set(base, new Set());
+		for (const line of JSON.parse(row.value)) byUrl.get(base).add(line);
+	}
+	// У нового и прежнего исполнителей один TAKE. В общем ответе оставляем
+	// расширенное сообщение, если обе цели уже получили одно и то же вмешательство.
+	const lines = [];
+	for (const notices of byUrl.values()) {
+		for (const line of notices) {
+			const shorter = line.replace(`; ${OWNERSHIP_LOST}`, "");
+			if (shorter !== line) notices.delete(shorter);
+		}
+		lines.push(...notices);
+	}
+	return lines;
 }

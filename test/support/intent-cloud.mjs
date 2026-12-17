@@ -113,7 +113,16 @@ export function startMcp(t, env, server = SERVER) {
 			return { ok: true, text, parts };
 		}
 	};
-	return { call, tool, getStderr: () => stderr };
+	return {
+		call,
+		tool,
+		getStderr: () => stderr,
+		stop: () =>
+			new Promise((resolve) => {
+				child.once("exit", resolve);
+				child.kill();
+			}),
+	};
 }
 
 // ============ облако ============
@@ -128,6 +137,8 @@ export function startIntentCloud(
 		missingIntentIds = [],
 		hang = [],
 		changesLimit = 100,
+		changesHandler = null,
+		tokens = [TOKEN],
 		// задачи облака, на которые принимаются списания: id -> { title, totalMinutes }
 		workLogTasks = {},
 		// ответ GET /api/mcp/read/feature-questions; null — фичи нет (404)
@@ -305,7 +316,7 @@ export function startIntentCloud(
 			res.writeHead(code, { "content-type": "application/json" });
 			res.end(JSON.stringify(body));
 		};
-		if (req.headers.authorization !== `Bearer ${TOKEN}`) {
+		if (!tokens.some((token) => req.headers.authorization === `Bearer ${token}`)) {
 			return send(401, { error: "Invalid or revoked MCP token" });
 		}
 		let raw = "";
@@ -571,6 +582,7 @@ export function startIntentCloud(
 				if (path.endsWith("/intents/changes")) {
 					const since = url.searchParams.get("since");
 					state.changesQueries.push(since);
+					if (changesHandler) return changesHandler(url, send, req);
 					const items = [...state.views.values()]
 						.filter((view) => view.intentUpdatedAt > since)
 						.sort((a, b) => a.intentUpdatedAt.localeCompare(b.intentUpdatedAt))

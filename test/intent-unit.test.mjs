@@ -8,6 +8,11 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
 	INTENT_CACHE_DDL,
+	changeFeedKey,
+	normalizeChangeKeys,
+	drainChangeNotices,
+	saveChangePage,
+	nextChangePosition,
 	criteriaLines,
 	decideIntentGate,
 	describeIntentChange,
@@ -268,6 +273,13 @@ test("formatInboxItem: приоритет, владелец, критерии, �
 		formatInboxItem({ ...item, priority: "NONE", isMine: false, acceptanceCriteria: null }, []),
 		"- intent-1 Эндпойнт прогноза — свободная · без критериев\n  фича: Прогноз · пространство: acme · проект журнала: не привязан (sync_scope)",
 	);
+});
+
+test("самостоятельное намерение явно показывает отсутствие фичи", () => {
+	const standalone = view({ feature: null });
+	assert.match(formatInboxItem(standalone, []), /фича: без фичи/);
+	assert.match(formatIntentStatus(standalone), /фича: без фичи/);
+	assert.match(formatTakeContext({ context: standalone }, []), /Фича не привязана/);
 });
 
 test("formatTakeContext: критерии с версией, приоритет, исполнитель, проект и болванка draft_task", () => {
@@ -637,4 +649,82 @@ test("fetchIntentChanges и postIntentRelease: разбор ответов", asy
 		await fetchIntentChanges({ target: oldCloud, since: "2026-09-14T10:00:00.000Z" }),
 		{ kind: "unsupported" },
 	);
+});
+
+test("изменения: один и тот же ответ при перекрытии не дублирует уведомление, цели изолированы", () => {
+	const db = new DatabaseSync(":memory:");
+	db.exec(INTENT_CACHE_DDL);
+	const target = { url: "http://one", token: "one-key" };
+	const key = changeFeedKey(target);
+	const other = { url: "http://two", token: target.token };
+	const rotated = { ...target, token: "another-key" };
+	const since = "2026-09-14T09:00:00.000Z";
+	const item = view({ intentUpdatedAt: "2026-09-14T10:00:00.000Z" });
+	writeIntentView(db, {
+		targetUrl: target.url,
+		view: { ...item, priority: "LOW", intentUpdatedAt: since },
+		markSeen: true,
+	});
+	const result = { items: [item], serverTime: item.intentUpdatedAt, nextCursor: null };
+	const next = nextChangePosition(result, since, 1);
+	assert.equal(next.more, false, "полная последняя страница завершает опрос");
+	assert.equal(
+		nextChangePosition({ ...result, nextCursor: undefined }, since, 1).more,
+		true,
+		"старый сервер",
+	);
+	const updated = JSON.stringify(next.position);
+	const page = { key, target, updated, items: result.items };
+	assert.ok(saveChangePage(db, { ...page, stored: null }));
+	assert.equal(
+		saveChangePage(db, { ...page, stored: null }),
+		false,
+		"другой процесс уже записал страницу",
+	);
+	for (const isolated of [other, rotated]) {
+		assert.equal(readIntentMeta(db, changeFeedKey(isolated)), null);
+		assert.deepEqual(drainChangeNotices(db, [isolated]), []);
+	}
+	assert.equal(drainChangeNotices(db, [target]).length, 1);
+	assert.ok(saveChangePage(db, { ...page, stored: updated }));
+	assert.deepEqual(drainChangeNotices(db, [target]), []);
+	db.close();
+});
+
+test("изменения: старые ключи одного облака объединяются с сохранением ранней даты и очереди", () => {
+	const db = new DatabaseSync(":memory:");
+	db.exec(INTENT_CACHE_DDL);
+	const target = { url: "https://example.org/team", token: "test" };
+	const alias = { ...target, url: "HTTPS://EXAMPLE.ORG:443/team/api/mcp/journal-sync/?a=b#c" };
+	const key = changeFeedKey(target);
+	const raw = key.replace(target.url, alias.url);
+	assert.equal(changeFeedKey(alias), key);
+	const older = "2026-09-01T10:00:00.000Z";
+	const later = "2026-09-11T10:00:00.000Z";
+	writeIntentMeta(db, `changes_since:${target.url}`, later);
+	writeIntentMeta(db, `changes_since:${alias.url}`, older);
+	writeIntentMeta(db, key, JSON.stringify({ since: later, cursor: "A" }));
+	writeIntentMeta(db, raw, JSON.stringify({ since: older, cursor: "B" }));
+	writeIntentMeta(db, `${key}:notices`, JSON.stringify(["A", "B"]));
+	writeIntentMeta(db, `${raw}:notices`, JSON.stringify(["B", "C"]));
+	writeIntentMeta(db, `${key}:view:intent`, JSON.stringify({ intentUpdatedAt: older }));
+	writeIntentMeta(db, `${raw}:view:intent`, JSON.stringify({ intentUpdatedAt: later }));
+	writeIntentMeta(
+		db,
+		`changes_legacy:${alias.url}:intent`,
+		JSON.stringify({ intentUpdatedAt: older }),
+	);
+	normalizeChangeKeys(db);
+	normalizeChangeKeys(db);
+	assert.equal(readIntentMeta(db, raw), null);
+	assert.equal(readIntentMeta(db, `changes_since:${target.url}`), older);
+	assert.deepEqual(JSON.parse(readIntentMeta(db, key)), { since: older, cursor: null });
+	assert.equal(JSON.parse(readIntentMeta(db, `${key}:view:intent`)).intentUpdatedAt, later);
+	assert.equal(
+		JSON.parse(readIntentMeta(db, `changes_legacy:${target.url}:intent`)).intentUpdatedAt,
+		older,
+	);
+	assert.deepEqual(drainChangeNotices(db, [alias]), ["A", "B", "C"]);
+	assert.deepEqual(drainChangeNotices(db, [target]), []);
+	db.close();
 });

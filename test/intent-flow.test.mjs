@@ -7,6 +7,13 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+	changeFeedKey,
+	INTENT_CACHE_DDL,
+	readIntentMeta,
+	writeIntentMeta,
+	writeIntentView,
+} from "../intent.mjs";
 
 import {
 	LEAD,
@@ -754,4 +761,233 @@ test("опрос изменений: страница из одинаковых 
 		(since, index) => index > 0 && since === queries[index - 1],
 	).length;
 	assert.ok(repeats <= 3, `курсор топчется на месте: ${repeats} повторов из ${queries.length}`);
+});
+
+function openPollDb(t, path) {
+	const db = new DatabaseSync(path);
+	t.after(() => db.close());
+	// Сервер пишет страницы в эту же БД из другого процесса.
+	db.exec("PRAGMA busy_timeout = 5000");
+	db.exec(INTENT_CACHE_DDL);
+	return db;
+}
+
+test("опрос изменений: 1101 запись, перезапуск после 10 страниц, обрыв и повтор без дублей", async (t) => {
+	const dir = tmpDir();
+	const tie = "2026-10-05T13:00:00.000Z";
+	const since = "2026-10-05T12:59:00.000Z";
+	const end = "2026-10-05T13:00:10.000Z";
+	const views = Array.from({ length: 1101 }, (_, i) => ({
+		id: `same-${String(i).padStart(4, "0")}`,
+		title: "Задача",
+		intentUpdatedAt: tie,
+		isMine: i !== 1100,
+		priority: "HIGH",
+	}));
+	const requests = [];
+	let fail = true;
+	const cloud = await startIntentCloud(t, {
+		changesHandler(url, send, req) {
+			const cursor = url.searchParams.get("cursor");
+			const start = url.searchParams.get("since");
+			requests.push({ cursor, start });
+			if (cursor === "same-0999" && fail) return req.socket.destroy();
+			const available = views.filter(
+				(view) => view.intentUpdatedAt > start && (!cursor || view.id > cursor),
+			);
+			const items = available.slice(0, 100);
+			const nextCursor = available.length > items.length ? items.at(-1).id : null;
+			return send(200, { items, nextCursor, serverTime: nextCursor ? tie : end });
+		},
+	});
+	const env = mcpEnv(dir, cloud.baseUrl, { ACTARI_INTENT_POLL_MS: "300" });
+	const db = openPollDb(t, env.ACTARI_DB);
+	const key = changeFeedKey({ url: cloud.baseUrl, token: TOKEN });
+	writeIntentMeta(db, `changes_since:${cloud.baseUrl}`, since);
+	db.exec("BEGIN");
+	for (const view of views) {
+		writeIntentView(db, {
+			targetUrl: cloud.baseUrl,
+			view: { ...view, isMine: true, priority: "LOW", intentUpdatedAt: since },
+			markSeen: true,
+		});
+	}
+	db.exec("COMMIT");
+	const position = () => JSON.parse(readIntentMeta(db, key) ?? "null");
+	const first = startMcp(t, env);
+	assert.ok(await waitFor(() => position()?.cursor === "same-0999", 8000), first.getStderr());
+	await first.stop();
+	assert.deepEqual(position(), { since, cursor: "same-0999" });
+	const before = requests.length;
+	const retry = startMcp(t, env);
+	assert.ok(await waitFor(() => requests.length > before, 5000));
+	assert.deepEqual(requests[before], { start: since, cursor: "same-0999" });
+	assert.deepEqual(position(), { since, cursor: "same-0999" });
+	fail = false;
+	assert.ok(await waitFor(() => requests.some((q) => q.start > tie), 6000), retry.getStderr());
+	assert.deepEqual(
+		requests.slice(0, 10).map((q) => q.cursor),
+		[null, ...Array.from({ length: 9 }, (_, i) => views[100 * (i + 1) - 1].id)],
+	);
+	assert.ok(requests.filter((q) => q.cursor === "same-0999").length >= 2);
+	assert.ok(requests.filter((q) => q.start === since).every((q) => q.cursor || q === requests[0]));
+	assert.ok(requests.filter((q) => q.start > tie).every((q) => q.cursor === null));
+	const message = await retry.tool("list_tasks");
+	assert.deepEqual(
+		[...message.text.matchAll(/\((same-\d+)\)/g)].map((m) => m[1]),
+		views.map((view) => view.id),
+	);
+	assert.match(message.text, /намерение больше не твоё/);
+	assert.doesNotMatch((await retry.tool("list_tasks")).text, /same-/);
+});
+
+for (const order of [
+	["b", "a"],
+	["a", "b"],
+]) {
+	test(`опрос изменений: два токена на одном адресе, порядок ${order.join(",")}`, async (t) => {
+		const dir = tmpDir();
+		const initial = {
+			id: "shared",
+			title: "Задача",
+			priority: "LOW",
+			isMine: true,
+			intentUpdatedAt: "2026-10-05T12:00:00.000Z",
+		};
+		let owner = "b";
+		let time = "2026-10-05T13:00:00.000Z";
+		const cloud = await startIntentCloud(t, {
+			tokens: order,
+			changesHandler(_url, send, req) {
+				const isMine = req.headers.authorization === `Bearer ${owner}`;
+				const takenBy = { id: owner, name: owner };
+				const item = {
+					...initial,
+					isMine,
+					takenBy,
+					intentUpdatedAt: time,
+					lastIntervention: { kind: "TAKE", by: takenBy, at: time },
+				};
+				return send(200, { items: [item], nextCursor: null, serverTime: time });
+			},
+		});
+		const targets = order.map((token) => ({
+			url: token === "a" ? `${cloud.baseUrl}/api/mcp/journal-sync` : cloud.baseUrl,
+			token,
+			alias: token,
+			journalId: token,
+		}));
+		const env = cleanEnv({
+			ACTARI_DB: join(dir, "journal.db"),
+			ACTARI_SCHEMA: SCHEMA,
+			ACTARI_SYNC_CONFIG: join(dir, "sync.json"),
+			ACTARI_INTENT_POLL_MS: "100",
+		});
+		writeFileSync(env.ACTARI_SYNC_CONFIG, JSON.stringify({ targets }));
+		const db = openPollDb(t, env.ACTARI_DB);
+		// Кэш прежней версии знает только адрес. После обновления обе цели
+		// должны независимо заметить потерю владения при передаче туда и обратно.
+		writeIntentView(db, { targetUrl: cloud.baseUrl, view: initial, markSeen: true });
+		writeIntentMeta(db, `changes_since:${cloud.baseUrl}`, initial.intentUpdatedAt);
+		const client = startMcp(t, env);
+		for (const previous of ["a", "b"]) {
+			const since = new Date(Date.parse(time) - 1000).toISOString();
+			assert.ok(
+				await waitFor(() =>
+					targets.every(
+						(target) =>
+							JSON.parse(readIntentMeta(db, changeFeedKey(target)) ?? "null")?.since === since,
+					),
+				),
+				client.getStderr(),
+			);
+			for (const target of targets) {
+				const queue = readIntentMeta(db, `${changeFeedKey(target)}:notices`) ?? "";
+				assert.equal(queue.includes("намерение больше не твоё"), target.token === previous, queue);
+			}
+			const message = await client.tool("list_tasks");
+			assert.equal(message.text.match(/намерение больше не твоё/g)?.length, 1);
+			assert.equal(message.text.match(/\(shared\)/g)?.length, 1);
+			const count = cloud.state.changesQueries.length;
+			assert.ok(await waitFor(() => cloud.state.changesQueries.length >= count + 3));
+			assert.doesNotMatch((await client.tool("list_tasks")).text, /\(shared\)/);
+			owner = "a";
+			time = "2026-10-05T14:00:00.000Z";
+		}
+	});
+}
+
+test("опрос изменений: повторное подключение через connect сохраняет старый адрес со слешем и дату", async (t) => {
+	const dir = tmpDir();
+	const since = "2026-10-05T12:00:00.000Z";
+	const time = "2026-10-05T13:00:00.000Z";
+	const view = { id: "reconnect", title: "Задача", isMine: true, intentUpdatedAt: since };
+	const cloud = await startIntentCloud(t, {
+		changesHandler(url, send) {
+			const items =
+				url.searchParams.get("since") < time
+					? [{ ...view, isMine: false, intentUpdatedAt: time }]
+					: [];
+			return send(200, { items, nextCursor: null, serverTime: "2026-10-05T14:00:00.000Z" });
+		},
+	});
+	const env = cleanEnv({
+		ACTARI_DB: join(dir, "journal.db"),
+		ACTARI_SCHEMA: SCHEMA,
+		ACTARI_SYNC_CONFIG: join(dir, "sync.json"),
+		ACTARI_INTENT_POLL_MS: "150",
+	});
+	const db = openPollDb(t, env.ACTARI_DB);
+	writeIntentView(db, { targetUrl: cloud.baseUrl, view, markSeen: true });
+	const raw = `${cloud.baseUrl}/`;
+	db.prepare("UPDATE intent_cache SET target_url=?").run(raw);
+	writeIntentMeta(db, `changes_since:${raw}`, since);
+	const client = startMcp(t, env);
+	const connected = await client.tool("connect", { url: raw, token: TOKEN, journal_id: "same" });
+	assert.match(connected.text, /подключено:/);
+	assert.ok(await waitFor(() => cloud.state.changesQueries.length >= 2));
+	assert.equal(cloud.state.changesQueries[0], since);
+	assert.match((await client.tool("list_tasks")).text, /намерение больше не твоё/);
+	assert.doesNotMatch((await client.tool("list_tasks")).text, /\(reconnect\)/);
+});
+
+test("опрос изменений: старый адрес с journal-sync сохраняет курсор, сравнение и очередь при перезапуске", async (t) => {
+	const dir = tmpDir();
+	const since = "2026-10-05T12:00:00.000Z";
+	const time = "2026-10-05T13:00:00.000Z";
+	const view = { id: "carried", title: "Задача", isMine: false, intentUpdatedAt: time };
+	const requests = [];
+	const cloud = await startIntentCloud(t, {
+		changesHandler(url, send) {
+			requests.push(Object.fromEntries(url.searchParams));
+			return send(200, { items: [view], serverTime: time, nextCursor: null });
+		},
+	});
+	const env = mcpEnv(dir, cloud.baseUrl, { ACTARI_INTENT_POLL_MS: "120" });
+	const db = openPollDb(t, env.ACTARI_DB);
+	const target = { url: cloud.baseUrl, token: TOKEN };
+	const base = changeFeedKey(target);
+	const rawUrl = `${cloud.baseUrl}/api/mcp/journal-sync/`;
+	const old = base.replace(cloud.baseUrl, rawUrl);
+	writeIntentView(db, { targetUrl: cloud.baseUrl, view, markSeen: true });
+	db.prepare("UPDATE intent_cache SET target_url=?").run(rawUrl);
+	const cursor = "keep-me";
+	writeIntentMeta(db, old, JSON.stringify({ since, cursor }));
+	writeIntentMeta(
+		db,
+		`${old}:view:carried`,
+		JSON.stringify({ ...view, isMine: true, intentUpdatedAt: since }),
+	);
+	writeIntentMeta(db, `${old}:notices`, JSON.stringify(["Уже в очереди"]));
+	const unrelated = changeFeedKey({ ...target, url: `${cloud.baseUrl}/other` });
+	writeIntentMeta(db, `${unrelated}:notices`, JSON.stringify(["Другое облако"]));
+	const client = startMcp(t, env);
+	assert.ok(await waitFor(() => requests.length >= 2), client.getStderr());
+	assert.deepEqual(requests[0], { since, cursor });
+	const msg = await client.tool("list_tasks");
+	assert.match(msg.text, /Уже в очереди/);
+	assert.match(msg.text, /намерение больше не твоё/);
+	assert.doesNotMatch(msg.text, /Другое облако/);
+	assert.doesNotMatch((await client.tool("list_tasks")).text, /Уже в очереди|\(carried\)/);
+	assert.ok(readIntentMeta(db, `${unrelated}:notices`));
 });

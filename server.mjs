@@ -11,6 +11,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ADR_FORMAT_HINT, parseAdrSections } from "./adr.mjs";
+import { bugTestRoundTools } from "./tools/bug-test-rounds.mjs";
 import { readEnv } from "./env.mjs";
 import { collectPassport } from "./passport.mjs";
 import { formatAgentPhrases } from "./agent-phrases.mjs";
@@ -41,6 +42,7 @@ import {
 	resolveCloudUrl,
 	resolveDbPath,
 	resolveSyncScope,
+	shouldSyncEvent,
 	syncUrlFromBase,
 	targetAlias,
 	writeSyncConfig,
@@ -65,7 +67,12 @@ import {
 	UNSUPPORTED_NOTICE,
 	decideIntentGate,
 	deletedReasonText,
-	describeIntentChange,
+	changeFeedKey,
+	changeCloudUrl,
+	normalizeChangeKeys,
+	drainChangeNotices,
+	nextChangePosition,
+	saveChangePage,
 	fetchIntent,
 	fetchIntentChanges,
 	formatInboxItem,
@@ -257,6 +264,7 @@ dbIdentity = statDbFile();
 
 // Служебные таблицы кэша намерений (спека 2026-09-14 §9.1) — не события.
 db.exec(INTENT_CACHE_DDL);
+normalizeChangeKeys(db);
 
 // Индекс поиска: создаётся и при смене версии перестраивается НА МЕСТЕ в транзакции
 // (файл базы не подменяется — инциденты 92, 93, 152).
@@ -288,33 +296,59 @@ const insertEventStmt = db.prepare("INSERT INTO events(task_id, type, payload) V
 // блокирует и не роняет запись: нет конфига — молчаливый no-op, ошибка/офлайн —
 // одна строка в stderr (курсор просто отстаёт до следующего пуша).
 let syncInFlight = false;
-let syncQueued = false;
+let syncQueued = null;
 function scheduleAutoPush() {
+	try {
+		// Без целей на момент записи не ставим отправку в очередь. Иначе появившийся
+		// позже sync.json может открыть весь журнал ещё до первого sync_scope.
+		const targets = loadSyncTargets({ dbPath: DB_PATH });
+		if (targets.length > 0) enqueueAutoPush(targets);
+	} catch (err) {
+		console.error(`actari: авто-пуш синка не прошёл: ${err.message}`);
+	}
+}
+
+// Между любыми двумя запросами могут смениться настройки и привязки.
+// Для GET нужен действующий адресат, для POST — ещё и доступ ко всему батчу.
+function canAutoPush(target, batch) {
+	const configured = loadSyncTargets({ dbPath: DB_PATH, log: () => {} }).some(
+		(t) => t.url === target.url && t.journalId === target.journalId && t.token === target.token,
+	);
+	if (!configured || !batch) return configured;
+
+	assertSameDatabaseFile();
+	const scope = resolveSyncScope({
+		projects: db.prepare("SELECT name, cloud_workspace_id FROM projects").all(),
+		workspaceId: batch.workspaceId,
+		workspaceCount: batch.workspaceCount,
+	});
+	return batch.events.every((event) => shouldSyncEvent(event, scope.projects));
+}
+
+function enqueueAutoPush(targets) {
 	if (syncInFlight) {
-		syncQueued = true;
+		syncQueued = targets;
 		return;
 	}
 	syncInFlight = true;
 	setImmediate(async () => {
 		try {
-			const targets = loadSyncTargets({ dbPath: DB_PATH });
-			if (targets.length > 0) {
-				// Цели независимы: ошибка одной — строка в stderr, остальные едут.
-				const result = await pushJournal({ dbPath: DB_PATH, targets });
-				for (const target of result.targets) {
-					for (const warning of target.warnings ?? []) pushNotice(syncWarningText(warning));
-					if (!target.error) continue;
-					const where = targets.length > 1 ? ` (${target.alias})` : "";
-					console.error(`actari: авто-пуш синка не прошёл${where}: ${target.error}`);
-				}
+			// Цели независимы: ошибка одной — строка в stderr, остальные едут.
+			const result = await pushJournal({ dbPath: DB_PATH, targets, canSend: canAutoPush });
+			for (const target of result.targets) {
+				for (const warning of target.warnings ?? []) pushNotice(syncWarningText(warning));
+				if (!target.error) continue;
+				const where = targets.length > 1 ? ` (${target.alias})` : "";
+				console.error(`actari: авто-пуш синка не прошёл${where}: ${target.error}`);
 			}
 		} catch (err) {
 			console.error(`actari: авто-пуш синка не прошёл: ${err.message}`);
 		} finally {
 			syncInFlight = false;
 			if (syncQueued) {
-				syncQueued = false;
-				scheduleAutoPush();
+				const queued = syncQueued;
+				syncQueued = null;
+				enqueueAutoPush(queued);
 			}
 		}
 	});
@@ -395,6 +429,7 @@ function pushNotice(line) {
 }
 
 function drainNotices() {
+	for (const line of drainChangeNotices(db, usableTargets())) pushNotice(line);
 	return pendingNotices.splice(0, pendingNotices.length);
 }
 
@@ -402,7 +437,7 @@ function drainNotices() {
 // и приклеенный к нему текст сломал бы разбор у любого клиента.
 function contentWithNotices(text) {
 	const lines = drainNotices();
-	const content = [{ type: "text", text }];
+	const content = [typeof text === "string" ? { type: "text", text } : text];
 	if (lines.length > 0) content.push({ type: "text", text: formatNotices(lines) });
 	return content;
 }
@@ -426,8 +461,8 @@ function orderedTargets(preferredUrl) {
 	const targets = usableTargets();
 	if (!preferredUrl) return targets;
 	return [
-		...targets.filter((target) => target.url === preferredUrl),
-		...targets.filter((target) => target.url !== preferredUrl),
+		...targets.filter((target) => changeCloudUrl(target.url) === preferredUrl),
+		...targets.filter((target) => changeCloudUrl(target.url) !== preferredUrl),
 	];
 }
 
@@ -456,7 +491,7 @@ function featureQuestionsFailure(tool, row, result) {
 		case "not_found":
 			return result.reason ?? "фича не найдена в облаке";
 		case "forbidden":
-			return `нет доступа к пространству ${row.cloud_workspace_id} (403)`;
+			return result.reason || `нет доступа к пространству ${row.cloud_workspace_id} (403)`;
 		case "unsupported":
 			return `облако не поддерживает ${tool} (старая версия сервера)`;
 		case "invalid": {
@@ -588,7 +623,7 @@ async function checkIntentGate(act, intentTaskId, localCreatedAt = null, extra =
 		localStatus: extra.localStatus ?? null,
 	});
 	if (found.target) {
-		writeIntentView(db, { targetUrl: found.target.url, view: found.view, markSeen: false });
+		writeIntentView(db, { target: found.target, view: found.view, markSeen: false });
 	}
 	for (const notice of decision.notices) pushNotice(notice);
 	if (decision.block) throw new Error(decision.block);
@@ -658,7 +693,7 @@ async function summarizeIntent(intentTaskId) {
 		return { intent_task_id: intentTaskId, state: null, source };
 	}
 	if (found.target) {
-		writeIntentView(db, { targetUrl: found.target.url, view: found.view, markSeen: false });
+		writeIntentView(db, { target: found.target, view: found.view, markSeen: false });
 	}
 	return {
 		intent_task_id: intentTaskId,
@@ -872,7 +907,82 @@ function scheduleEmbeddingFill(embedder) {
 	});
 }
 
+// Снимки не должны уйти по очереди во все подключенные облака при 404.
+// target выбирает ровно одну настроенную цель, никогда не произвольный URL.
+const checkCloud = {
+	type: "string",
+	description: "Алиас подключения, обязателен при нескольких облаках",
+};
+const checkCardFields = {
+	target: checkCloud,
+	feature_id: { type: "string", description: "Id карточки фичи в облаке" },
+	task_id: { type: "string", description: "Id задачи или недочёта в облаке" },
+};
+
+function checkCard({ feature_id, task_id }) {
+	if (Boolean(feature_id?.trim()) === Boolean(task_id?.trim()))
+		throw new Error("Укажите ровно одно поле feature_id или task_id");
+	return feature_id?.trim() ? { featureId: feature_id.trim() } : { taskId: task_id.trim() };
+}
+
+async function requestChecks(alias, ref, input) {
+	const path = input
+		? "/api/mcp/check-results"
+		: `/api/mcp/read/check-results?${new URLSearchParams(ref)}`;
+	return requestCheckCloud(alias, path, input ? { target: ref, input } : undefined);
+}
+
+async function requestCheckCloud(alias, path, input, image = false) {
+	const targets = usableTargets();
+	if (!targets.length) throw new Error("Подключите облако через connect для работы с проверками");
+	const cloud = alias
+		? targets.find((item) => item.alias === alias)
+		: targets.length === 1
+			? targets[0]
+			: null;
+	if (!cloud)
+		throw new Error(
+			`Уточните target. Доступные подключения — ${targets.map((item) => item.alias).join(", ")}`,
+		);
+	const base = normalizeBaseUrl(cloud.url);
+	let response, body;
+	try {
+		response = await fetch(base + path, {
+			method: input ? "POST" : "GET",
+			headers: {
+				Authorization: `Bearer ${cloud.token}`,
+				...(input ? { "Content-Type": "application/json" } : {}),
+			},
+			body: input ? JSON.stringify(input) : undefined,
+			signal: AbortSignal.timeout(INBOX_TIMEOUT),
+			redirect: "error",
+		});
+		if (image && response.ok) {
+			const mimeType = response.headers.get("content-type");
+			if (!["image/png", "image/jpeg", "image/webp"].includes(mimeType)) throw new Error();
+			const bytes = Buffer.from(await response.arrayBuffer());
+			if (!bytes.length || bytes.length > 5 * 1024 * 1024) throw new Error();
+			return { type: "image", mimeType, data: bytes.toString("base64") };
+		}
+		body = await response.json();
+	} catch {
+		throw new Error(
+			input
+				? "Нет подтверждения из облака. Повторите отправку с тем же submission_key"
+				: "Не удалось прочитать проверки из облака",
+		);
+	}
+	if (response.status === 403) throw new Error("Недостаточно прав для доступа к проверке");
+	if (response.status === 401) throw new Error("Проверьте токен подключения к облаку");
+	if (response.status === 404) throw new Error("Карточка, проверка или материал недоступны");
+	if (response.status === 409 && ["CONFLICT", "CONFIRM"].includes(body?.code))
+		throw new Error(`${body.code} — ${body.error}`);
+	if (!response.ok) throw new Error(body?.error ?? "Облако отклонило запрос проверки");
+	return body;
+}
+
 const TOOLS = [
+	...bugTestRoundTools(checkCloud, requestCheckCloud),
 	{
 		name: "collect_passport",
 		description:
@@ -2076,7 +2186,7 @@ const TOOLS = [
 				}
 				// Увиденные критерии — те, что отдал take: смена до draft даст разницу.
 				if (body.intent?.id) {
-					writeIntentView(db, { targetUrl: target.url, view: body.intent, markSeen: true });
+					writeIntentView(db, { target, view: body.intent, markSeen: true });
 				}
 				return formatTakeContext(body, projectsOfWorkspace(body.context.workspace?.id));
 			}
@@ -2119,7 +2229,7 @@ const TOOLS = [
 				cachedAt: found.target ? null : found.cached?.fetched_at,
 			});
 			if (found.target) {
-				writeIntentView(db, { targetUrl: found.target.url, view: found.view, markSeen: true });
+				writeIntentView(db, { target: found.target, view: found.view, markSeen: true });
 			}
 			return text;
 		},
@@ -2167,8 +2277,7 @@ const TOOLS = [
 				});
 				if (result.kind === "ok") {
 					const intent = result.body?.intent;
-					if (intent?.id)
-						writeIntentView(db, { targetUrl: target.url, view: intent, markSeen: false });
+					if (intent?.id) writeIntentView(db, { target, view: intent, markSeen: false });
 					const drafts = attempts.filter((row) => row.status === "DRAFT");
 					const tail =
 						drafts.length > 0
@@ -2247,7 +2356,7 @@ const TOOLS = [
 					// Автор критериев — сам агент: они увидены, accept по ним не споткнётся.
 					if (result.body.intent?.id) {
 						writeIntentView(db, {
-							targetUrl: target.url,
+							target,
 							view: result.body.intent,
 							markSeen: true,
 						});
@@ -2508,10 +2617,97 @@ const TOOLS = [
 			const result = await postFeatureHandoff({ target, body, timeoutMs: INBOX_TIMEOUT });
 			if (result.kind === "ok") return formatHandoffResult(result.body);
 			if (result.kind === "blocked") throw new Error(formatHandoffBlocked(result.body));
-			if (result.kind === "forbidden" && result.reason) throw new Error(result.reason);
 			throw new Error(featureQuestionsFailure("handoff_feature", row, result));
 		},
 	},
+	{
+		name: "record_check_result",
+		description:
+			"Сохранить результат проверки в облаке и получить id и ссылку. Укажите feature_id либо task_id. Нужен токен WRITE. При повторе сохраните submission_key и содержимое, для нового прогона выберите новый ключ. Запись не меняет статус и тест-план.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				...checkCardFields,
+				submission_key: { type: "string", description: "Уникальный ключ отправки, например UUID" },
+				title: { type: "string" },
+				outcome: { type: "string", enum: ["PASSED", "FAILED", "BLOCKED"] },
+				blocks: {
+					type: "array",
+					description:
+						"Блоки по порядку. Нужен текст. Снимки PNG, JPEG, WebP в base64 без префикса, до 5 МиБ каждый и 10 МиБ суммарно.",
+					items: {
+						oneOf: [
+							{
+								type: "object",
+								properties: { type: { const: "text" }, text: { type: "string" } },
+								required: ["type", "text"],
+								additionalProperties: false,
+							},
+							{
+								type: "object",
+								properties: { type: { const: "image" }, base64: { type: "string" } },
+								required: ["type", "base64"],
+								additionalProperties: false,
+							},
+						],
+					},
+				},
+				environment: { type: "string" },
+				build: { type: "string", description: "Сборка или коммит" },
+				test_plan_item_id: { type: "string", description: "Id существующего тест-кейса" },
+			},
+			required: ["submission_key", "title", "outcome", "blocks"],
+		},
+		handler: async (args) => {
+			const card = checkCard(args);
+			const { submission_key, title, outcome, blocks, environment, build, test_plan_item_id } =
+				args;
+			// Проверка tool-args покрывает только верхний уровень. В облако
+			// передаём исключительно текст и байты выбранных снимков.
+			let total = 0;
+			for (const block of blocks) {
+				if (block && Object.keys(block).length === 2) {
+					if (block.type === "text" && typeof block.text === "string") continue;
+					if (block.type === "image" && typeof block.base64 === "string" && block.base64) {
+						const size = Buffer.byteLength(block.base64, "base64");
+						total += size;
+						if (size > 5 * 1024 * 1024 || total > 10 * 1024 * 1024)
+							throw new Error("Допустимо до 5 МиБ на снимок и 10 МиБ суммарно");
+						if (Buffer.from(block.base64, "base64").toString("base64") === block.base64) continue;
+					}
+				}
+				throw new Error("Допустимы только текст и содержимое снимка в base64");
+			}
+			return requestChecks(args.target, card, {
+				submissionKey: submission_key,
+				title,
+				outcome,
+				blocks,
+				environment,
+				build,
+				testPlanItemId: test_plan_item_id,
+			});
+		},
+	},
+	{
+		name: "list_check_results",
+		description:
+			"Прочитать историю проверок карточки в облаке от новых к старым. Укажите feature_id либо task_id.",
+		inputSchema: { type: "object", properties: checkCardFields },
+		handler: async (args) => requestChecks(args.target, checkCard(args)),
+	},
+	{
+		name: "get_check_result",
+		description:
+			"Открыть одну проверку по её id в облаке. Ссылки на снимки требуют входа в Actari.",
+		inputSchema: {
+			type: "object",
+			properties: { target: checkCloud, result_id: { type: "string" } },
+			required: ["result_id"],
+		},
+		handler: async ({ target, result_id }) => requestChecks(target, { resultId: result_id }),
+	},
+
 	{
 		name: "log_time",
 		description:
@@ -2844,53 +3040,43 @@ let pollInFlight = false;
 
 async function pollIntentChanges() {
 	if (intentsUnsupported || pollInFlight) return;
-	const known = new Set(
-		db
-			.prepare("SELECT intent_task_id FROM intent_cache")
-			.all()
-			.map((row) => row.intent_task_id),
-	);
-	if (known.size === 0) return;
+	if (!db.prepare("SELECT 1 FROM intent_cache LIMIT 1").get()) return;
 	pollInFlight = true;
 	try {
 		const pageSize = Number(readEnv("CHANGES_PAGE")) || CHANGES_PAGE;
+		const polled = new Set();
 		for (const target of usableTargets()) {
-			const key = `changes_since:${target.url}`;
-			let since = readIntentMeta(db, key) ?? new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+			const key = changeFeedKey(target);
+			if (polled.has(key)) continue;
+			polled.add(key);
+			let stored = readIntentMeta(db, key);
+			let position = stored
+				? JSON.parse(stored)
+				: {
+						since:
+							readIntentMeta(db, `changes_since:${changeCloudUrl(target.url)}`) ??
+							new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+						cursor: null,
+					};
 			for (let page = 0; page < 10; page++) {
-				const result = await fetchIntentChanges({ target, since, timeoutMs: INTENT_TIMEOUT });
+				const result = await fetchIntentChanges({ target, ...position, timeoutMs: INTENT_TIMEOUT });
 				if (result.kind === "unsupported") {
 					markIntentsUnsupported();
 					return;
 				}
+				if (result.kind === "invalid_cursor") {
+					// Например, облако сменило секрет. Перечитаем с исходной даты.
+					if (readIntentMeta(db, key) === stored)
+						writeIntentMeta(db, key, JSON.stringify({ since: position.since, cursor: null }));
+					break;
+				}
 				if (result.kind !== "ok") break;
-				for (const view of result.items) {
-					if (!known.has(view.id)) continue;
-					const cached = readIntentCache(db, view.id);
-					pushNotice(describeIntentChange(view, cached?.view ?? null));
-					writeIntentView(db, { targetUrl: target.url, view, markSeen: false });
-				}
-				if (result.items.length >= pageSize) {
-					const lastAt = Date.parse(result.items.at(-1)?.intentUpdatedAt);
-					if (Number.isNaN(lastAt)) break;
-					// Перекрытие в 1 мс, но только вперёд: страница из одинаковых
-					// intentUpdatedAt вернула бы саму себя (облако фильтрует gt). Тогда
-					// шаг на lastAt — хвост этой группы сверх страницы теряется, это
-					// лучше вечного повтора одной страницы.
-					const overlap = lastAt - 1;
-					const nextSince = new Date(overlap > Date.parse(since) ? overlap : lastAt).toISOString();
-					if (nextSince === since) break;
-					since = nextSince;
-					writeIntentMeta(db, key, since);
-					continue;
-				}
-				// Курсор с перекрытием в секунду: одинаковые состояния отсекает
-				// describeIntentChange по intentUpdatedAt, пропуски хуже дублей.
-				const serverTime = Date.parse(result.serverTime);
-				if (!Number.isNaN(serverTime)) {
-					writeIntentMeta(db, key, new Date(serverTime - 1000).toISOString());
-				}
-				break;
+				const next = nextChangePosition(result, position.since, pageSize);
+				const updated = JSON.stringify(next.position);
+				if (!saveChangePage(db, { key, stored, updated, target, items: result.items })) break;
+				if (!next.more) break;
+				stored = updated;
+				position = next.position;
 			}
 		}
 	} finally {
@@ -2979,7 +3165,10 @@ function handle(msg) {
 				Promise.resolve()
 					.then(() => tool.handler(args))
 					.then((result) => {
-						const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+						const text =
+							typeof result === "string" || tool.name === "get_bug_test_round_image"
+								? result
+								: JSON.stringify(result, null, 2);
 						const content = contentWithNotices(text);
 						if (check.unknown.length)
 							content.push({

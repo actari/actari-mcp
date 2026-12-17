@@ -1,6 +1,6 @@
 {
   "name": "actari-mcp",
-  "version": "0.29.3",
+  "version": "0.31.0",
   "private": false,
   "type": "module",
   "description": "Task journal for AI agents: event sourcing over SQLite with an MCP interface. Policies set the rules. Zero dependencies.",
@@ -29,6 +29,7 @@
     "agent-phrases.json",
     "adr.mjs",
     "tool-args.mjs",
+    "tools/bug-test-rounds.mjs",
     "sync.mjs",
     "policy.mjs",
     "intent.mjs",

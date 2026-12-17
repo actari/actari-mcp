@@ -45,6 +45,7 @@ import {
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SCHEMA = join(ROOT, "schema.sql");
 const SERVER = join(ROOT, "server.mjs");
+const CONFIG_ON_REPLY = join(ROOT, "test/support/sync-config-on-reply.mjs");
 const SYNC_CLI = join(ROOT, "sync.mjs");
 
 const TOKEN = "test-mcp-token";
@@ -165,6 +166,8 @@ function startMockCloud(
 		forbidPostTo = [],
 		// (events, workspaceId) → предупреждения ingest, как у облака плана 1
 		postWarnings = null,
+		beforeCursorReply = null,
+		beforeBatchReply = null,
 	} = {},
 ) {
 	const state = {
@@ -179,7 +182,7 @@ function startMockCloud(
 		postPath: null,
 		postedWorkspaceIds: [],
 	};
-	const server = createServer((req, res) => {
+	const server = createServer(async (req, res) => {
 		const url = new URL(req.url, "http://127.0.0.1");
 		state.lastAuth = req.headers.authorization ?? null;
 		const send = (code, obj) => {
@@ -193,6 +196,7 @@ function startMockCloud(
 		}
 		if (req.method === "GET") {
 			state.gets += 1;
+			if (beforeCursorReply) await beforeCursorReply(state.gets);
 			state.cursorPath = url.pathname;
 			state.cursorHeaders = req.headers;
 			const journalId = url.searchParams.get("journalId");
@@ -210,7 +214,7 @@ function startMockCloud(
 		if (req.method === "POST") {
 			let body = "";
 			req.on("data", (c) => (body += c));
-			req.on("end", () => {
+			req.on("end", async () => {
 				state.posts += 1;
 				state.postPath = url.pathname;
 				const { workspaceId, journalId, events } = JSON.parse(body);
@@ -241,6 +245,7 @@ function startMockCloud(
 					if (e.seq > cursor) cursor = e.seq;
 				}
 				state.cursors.set(k, cursor);
+				if (beforeBatchReply) await beforeBatchReply(state.posts);
 				const warnings = postWarnings ? postWarnings(events, workspaceId) : [];
 				send(200, {
 					applied,
@@ -313,8 +318,8 @@ function runCli(env) {
 }
 
 // Минимальный MCP-клиент поверх спавна server.mjs (как в server.test.mjs).
-function startMcp(t, env) {
-	const child = spawn(process.execPath, [SERVER], {
+function startMcp(t, env, entry = SERVER) {
+	const child = spawn(process.execPath, [entry], {
 		env,
 		stdio: ["pipe", "pipe", "pipe"],
 	});
@@ -964,6 +969,112 @@ test("авто-пуш: запись события уезжает в облак�
 	r = await c.tool("draft_task", { project: "auto", slug: "one", title: "т", task_text: "x" });
 	assert.equal(r.ok, true);
 	assert.ok(await waitFor(() => cloudCursor(cloud) >= 2), "TaskDrafted доехал авто-пушем");
+});
+
+test("авто-пуш: заменённая до отправки цель и новая цель не получают отложенную запись", async (t) => {
+	const dir = tmpDir();
+	const dbPath = join(dir, "auto.db");
+	const old = await startMockCloud(t);
+	const next = await startMockCloud(t);
+	const config = (cloud) =>
+		JSON.stringify({ url: cloud.baseUrl, token: TOKEN, journalId: JOURNAL });
+	writeFileSync(join(dir, "sync.json"), config(old));
+	writeFileSync(join(dir, "sync.json.next"), config(next));
+	const c = startMcp(t, cleanEnv({ ACTARI_DB: dbPath, ACTARI_SCHEMA: SCHEMA }), CONFIG_ON_REPLY);
+
+	const registered = await c.tool("register_project", { name: "auto", root_path: "/tmp/auto" });
+	assert.equal(registered.ok, true);
+	// Просмотр области запрашивает курсор новой цели, но сам не запускает отправку.
+	const scope = await c.tool("sync_scope", {});
+	assert.match(scope.text, /ВСЕ проекты/);
+	assert.deepEqual([old.state.gets, next.state.gets], [0, 1]);
+
+	await c.tool("draft_task", { project: "auto", slug: "one", title: "т", task_text: "x" });
+	assert.ok(await waitFor(() => cloudCursor(next) === 2));
+	assert.deepEqual(appliedSeqs(next), [1, 2]);
+	assert.deepEqual(appliedSeqs(old), []);
+});
+
+for (const removed of ["a", "b"]) {
+	test(`авто-пуш: пока идёт GET первой цели, удалена цель ${removed}`, async (t) => {
+		const dir = tmpDir();
+		const gate = Promise.withResolvers();
+		const a = await startMockCloud(t, {
+			beforeCursorReply: (n) => (n === 1 ? gate.promise : undefined),
+		});
+		const b = await startMockCloud(t, { workspaces: [OTHER_WS] });
+		const [revoked, kept] = removed === "a" ? [a, b] : [b, a];
+		const configure = (...clouds) =>
+			writeSyncConfig({
+				dbPath: join(dir, "journal.db"),
+				config: {
+					targets: clouds.map(({ baseUrl }) => ({
+						url: baseUrl,
+						token: TOKEN,
+						journalId: JOURNAL,
+					})),
+				},
+			});
+		configure(a, b);
+		const c = startMcp(t, cleanEnv({ ACTARI_DB: join(dir, "journal.db"), ACTARI_SCHEMA: SCHEMA }));
+		try {
+			await c.tool("register_project", { name: "alpha", root_path: "/tmp/alpha" });
+			assert.ok(await waitFor(() => a.state.gets === 1));
+			configure(kept);
+			const task = await c.tool("draft_task", {
+				project: "alpha",
+				slug: "one",
+				title: "А",
+				task_text: "x",
+			});
+			assert.ok(task.ok);
+		} finally {
+			gate.resolve();
+		}
+		// Второй GET оставшейся цели означает, что первый проход завершён.
+		assert.ok(await waitFor(() => kept.state.gets >= 2 && cloudCursor(kept) === 2));
+		assert.deepEqual(appliedSeqs(kept), [1, 2]);
+		assert.equal(revoked.state.gets, removed === "a" ? 1 : 0);
+		assert.equal(revoked.state.posts, 0);
+	});
+}
+
+test("авто-пуш: перепривязка проекта между батчами останавливает отправку в старое пространство", async (t) => {
+	const dir = tmpDir();
+	const dbPath = makeMultiProjectDb(dir, { mappings: { alpha: WORKSPACE } });
+	const { db, raw } = openDb(dbPath);
+	for (let i = 0; i < BATCH_SIZE; i++) {
+		raw("_general", "ArtifactRecorded", {
+			project: "alpha",
+			kind: "note",
+			title: `note-${i}`,
+			body: "x",
+		});
+	}
+	db.close();
+	const gate = Promise.withResolvers();
+	const cloud = await startMockCloud(t, {
+		workspaces: [ALPHA_WS, OTHER_WS],
+		beforeBatchReply: (n) => (n === 1 ? gate.promise : undefined),
+	});
+	writeSyncConfig({ dbPath, config: { url: cloud.baseUrl, token: TOKEN, journalId: JOURNAL } });
+	const c = startMcp(t, cleanEnv({ ACTARI_DB: dbPath }));
+	try {
+		await c.tool("draft_task", { project: "alpha", slug: "two", title: "А", task_text: "x" });
+		assert.ok(await waitFor(() => cloud.state.posts === 1));
+		const moved = await c.tool("sync_scope", {
+			workspace: OTHER_WORKSPACE_SLUG,
+			projects: ["alpha"],
+		});
+		assert.match(moved.text, /other-space: alpha/);
+	} finally {
+		gate.resolve();
+	}
+	assert.ok(
+		await waitFor(() => cloudCursor(cloud, { workspaceId: OTHER_WORKSPACE }) === BATCH_SIZE + 9),
+	);
+	assert.equal(appliedSeqs(cloud).length, BATCH_SIZE);
+	assert.equal(appliedSeqs(cloud, { workspaceId: OTHER_WORKSPACE }).length, BATCH_SIZE + 4);
 });
 
 test("авто-пуш: недоступное облако не блокирует и не роняет запись", async (t) => {
@@ -1987,17 +2098,17 @@ test("MCP: две цели — sync_scope по каждой, привязка п
 	const dbPath = join(dir, "journal.db");
 	const acme = await startMockCloud(t);
 	const lab = await startMockCloud(t, { workspaces: [OTHER_WS] });
-	const c = startMcp(t, cleanEnv({ ACTARI_DB: dbPath, ACTARI_SCHEMA: SCHEMA }));
+	const c = startMcp(t, cleanEnv({ ACTARI_DB: dbPath, ACTARI_SCHEMA: SCHEMA }), CONFIG_ON_REPLY);
 
 	// Проекты и задачи заводим ДО настройки синка: seq 1,2 — ProjectRegistered,
 	// 3 — задача alpha, 4 — задача beta.
 	await c.tool("register_project", { name: "alpha", root_path: "/tmp/alpha" });
 	await c.tool("register_project", { name: "beta", root_path: "/tmp/beta", force: true });
 	await c.tool("draft_task", { project: "alpha", slug: "one", title: "А", task_text: "x" });
-	await c.tool("draft_task", { project: "beta", slug: "one", title: "Б", task_text: "y" });
 
+	// Сервер увидит обе цели при выдаче ответа на событие 4, до setImmediate.
 	writeFileSync(
-		join(dir, "sync.json"),
+		join(dir, "sync.json.next"),
 		JSON.stringify({
 			targets: [
 				{ alias: "acme", url: acme.baseUrl, token: TOKEN, journalId: JOURNAL },
@@ -2005,6 +2116,7 @@ test("MCP: две цели — sync_scope по каждой, привязка п
 			],
 		}),
 	);
+	await c.tool("draft_task", { project: "beta", slug: "one", title: "Б", task_text: "y" });
 
 	// Показ — по всем целям сразу, у каждой — пространства пользователя.
 	const before = await c.tool("sync_scope", {});
@@ -2016,6 +2128,8 @@ test("MCP: две цели — sync_scope по каждой, привязка п
 	const ambiguous = await c.tool("sync_scope", { projects: ["alpha"] });
 	assert.equal(ambiguous.ok, false);
 	assert.match(ambiguous.error, /укажи target: acme, lab/);
+
+	const beforeBinding = [appliedSeqs(acme), appliedSeqs(lab)];
 
 	// Человек называет цель алиасом; пространство у цели одно — slug не нужен.
 	const bound = await c.tool("sync_scope", { target: "acme", projects: ["alpha"] });
@@ -2040,6 +2154,7 @@ test("MCP: две цели — sync_scope по каждой, привязка п
 
 	assert.deepEqual(appliedSeqs(acme), [3], "в acme только задача alpha");
 	assert.deepEqual(appliedSeqs(lab), [4], "в lab только задача beta");
+	assert.deepEqual(beforeBinding, [[], []], "до первой привязки журнал не отправлялся");
 });
 
 test("MCP connect: alias добавляет вторую цель, без alias — перезапись как раньше", async (t) => {
