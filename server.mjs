@@ -933,6 +933,7 @@ async function requestChecks(alias, ref, input) {
 }
 
 async function requestCheckCloud(alias, path, input, image = false) {
+	const deferral = path.includes("/bug-deferral") || path.includes("/deferred-bugs");
 	const targets = usableTargets();
 	if (!targets.length) throw new Error("Подключите облако через connect для работы с проверками");
 	const cloud = alias
@@ -966,12 +967,24 @@ async function requestCheckCloud(alias, path, input, image = false) {
 		}
 		body = await response.json();
 	} catch {
+		if (deferral && response?.status === 404)
+			throw new Error("Облако не поддерживает отсрочку. Проверьте версию сервера.");
+		if (deferral && !input)
+			throw new Error("Нет данных о недочётах. Проверьте подключение и версию сервера.");
 		throw new Error(
 			input
 				? "Нет подтверждения из облака. Повторите отправку с тем же submission_key"
 				: "Не удалось прочитать проверки из облака",
 		);
 	}
+	if (deferral && response.status === 403)
+		throw new Error("Недостаточно прав для доступа к недочёту");
+	if (deferral && response.status === 404)
+		throw new Error("Недочёт или пространство недоступны. Проверьте версию сервера.");
+	if (deferral && response.status === 409)
+		throw new Error(
+			`CONFLICT — ${body?.error ?? "Состояние изменилось."} Перечитайте карточку через get_bug.`,
+		);
 	if (response.status === 403) throw new Error("Недостаточно прав для доступа к проверке");
 	if (response.status === 401) throw new Error("Проверьте токен подключения к облаку");
 	if (response.status === 404) throw new Error("Карточка, проверка или материал недоступны");

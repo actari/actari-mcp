@@ -20,7 +20,8 @@ async function setup(t, multiple = false) {
 	const calls = [];
 	async function cloud(alias) {
 		const http = createServer(async (req, res) => {
-			if (!req.url.includes("bug-test-rounds")) return res.writeHead(404).end();
+			if (!/bug-test-rounds|bug-deferral|deferred-bugs/.test(req.url))
+				return res.writeHead(404).end();
 			let raw = "";
 			for await (const chunk of req) raw += chunk;
 			const body = raw ? JSON.parse(raw) : undefined;
@@ -31,6 +32,26 @@ async function setup(t, multiple = false) {
 				url: req.url,
 				body,
 			});
+			if (req.url.includes("deferred-bugs"))
+				return res.end(JSON.stringify({ items: [], nextBefore: null }));
+			if (req.url.includes("bug-deferral")) {
+				if (body?.expectedVersion === 9)
+					return res.writeHead(409).end(JSON.stringify({ code: "CONFLICT", error: "Устарело" }));
+				if (body?.taskId === "old") return res.writeHead(404).end("<html>404</html>");
+				if (body?.taskId === "legacy") return res.end('{"ok":true}');
+				const deferred =
+					body?.action === "defer"
+						? { reason: body.reason, reviewOn: body.reviewOn ?? null }
+						: null;
+				return res.end(
+					JSON.stringify({
+						taskId: "t",
+						version: body ? body.expectedVersion + 1 : 0,
+						deferred,
+						history: [],
+					}),
+				);
+			}
 			if (req.url.includes("imageId="))
 				return res.writeHead(200, { "content-type": "image/png" }).end("abc");
 			if (body?.version === 9)
@@ -189,4 +210,81 @@ test("код конфликта и подтверждение различимы
 	}
 	assert.deepEqual(calls[1].body, calls[2].body);
 	assert.equal(calls[2].body.submissionKey, "k");
+});
+
+test("stdio — карточка по ключу, список пространства, день и повтор с тем же ключом", async (t) => {
+	const { calls, client } = await setup(t);
+	const tools = (await client.call("tools/list")).result.tools;
+	const schema = (name) => tools.find((tool) => tool.name === name)?.inputSchema;
+	for (const name of ["get_bug", "list_deferred_bugs", "defer_bug", "resume_bug"])
+		assert.ok(schema(name), name);
+	assert.deepEqual(schema("transition_bug").properties.action.enum, ["work", "handoff", "reopen"]);
+	assert.deepEqual(schema("transition_bug").required, ["task_id", "submission_key", "action"]);
+	const read = await client.tool("get_bug", { task_id: "ACT-12" });
+	assert.equal(read.data.taskId, "t");
+	assert.equal(calls.at(-1).url, "/api/mcp/read/bug-deferral?taskId=ACT-12");
+	const list = await client.tool("list_deferred_bugs", { workspace: "team", before: 12 });
+	assert.deepEqual(list.data, { items: [], nextBefore: null });
+	assert.equal(calls.at(-1).url, "/api/mcp/read/deferred-bugs?workspace=team&before=12");
+	const pause = {
+		...submit,
+		expected_version: read.data.version,
+		reason: "Решение",
+		review_on: "2027-01-14",
+	};
+	for (let i = 0; i < 2; ++i) {
+		const result = await client.tool("defer_bug", pause);
+		assert.equal(result.data.deferred.reviewOn, pause.review_on);
+		assert.deepEqual(calls.at(-1).body, {
+			taskId: "t",
+			submissionKey: "k",
+			action: "defer",
+			expectedVersion: 0,
+			reason: pause.reason,
+			reviewOn: pause.review_on,
+		});
+	}
+	const resumed = await client.tool("resume_bug", {
+		...task,
+		expected_version: 1,
+		submission_key: "next",
+	});
+	assert.equal(resumed.data.deferred, null);
+	assert.deepEqual(calls.at(-1).body, {
+		taskId: "t",
+		submissionKey: "next",
+		action: "resume",
+		expectedVersion: 1,
+	});
+});
+
+test("stdio — выбор одного облака, проверка параметров, конфликт и старый сервер", async (t) => {
+	const { calls, client } = await setup(t, true);
+	const pause = { ...submit, target: "b", expected_version: 0, reason: "Решение" };
+	for (const extra of [
+		{ target: undefined },
+		{ target: "unknown" },
+		{ task_id: "ACT-12" },
+		{ reason: "  " },
+		{ expected_version: -1 },
+		{ source: "MANUAL" },
+		{ review_on: "2027-02-29" },
+	]) {
+		assert.equal((await client.tool("defer_bug", { ...pause, ...extra })).ok, false);
+	}
+	assert.equal((await client.tool("list_deferred_bugs", { target: "b" })).ok, false);
+	assert.equal(calls.length, 0);
+	const success = await client.tool("defer_bug", pause);
+	assert.equal(success.data.deferred.reviewOn, null);
+	assert.equal(calls[0].url, "/api/mcp/bug-deferral");
+	const conflict = await client.tool("defer_bug", { ...pause, expected_version: 9 });
+	assert.equal(conflict.ok, false);
+	assert.match(conflict.text, /CONFLICT.*get_bug/);
+	for (const task_id of ["old", "legacy"]) {
+		const result = await client.tool("defer_bug", { ...pause, task_id });
+		assert.equal(result.ok, false);
+		assert.match(result.text, /облак|сервер/);
+	}
+	assert.equal(calls.length, 4);
+	assert.ok(calls.every((call) => call.alias === "b" && call.token === "Bearer token-b"));
 });

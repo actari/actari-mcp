@@ -63,16 +63,52 @@ function validateBlocks(items) {
 function validate(properties, args) {
 	for (const [key, value] of Object.entries(args)) {
 		if (!Object.hasOwn(properties, key) || value === null)
-			throw new Error("Проверьте параметры перепроверки");
+			throw new Error("Проверьте параметры команды");
 		const field = properties[key];
 		if (
 			(field.enum && !field.enum.includes(value)) ||
-			(field.type === "integer" && (!Number.isSafeInteger(value) || value < 0)) ||
-			(field.minLength && (!value.trim() || value.length > field.maxLength))
+			(field.type === "integer" &&
+				(!Number.isSafeInteger(value) ||
+					value < field.minimum ||
+					(field.maximum !== undefined && value > field.maximum))) ||
+			(field.minLength &&
+				(!value.trim() || (field.maxLength !== undefined && value.length > field.maxLength)))
 		)
 			throw new Error(`Неверное значение поля ${key}`);
 	}
 	if (args.blocks) validateBlocks(args.blocks);
+}
+
+function checkCard(body, input) {
+	if (
+		typeof body?.taskId !== "string" ||
+		!body.taskId ||
+		(input && (input.taskId.trim() !== body.taskId || body.version <= input.expectedVersion)) ||
+		!Number.isSafeInteger(body.version) ||
+		body.version < 0 ||
+		!Array.isArray(body.history) ||
+		!(body.deferred === null || typeof body.deferred?.reason === "string")
+	)
+		throw new Error(
+			"Облако не подтвердило состояние недочёта. Проверьте версию сервера и вызовите get_bug.",
+		);
+	return body;
+}
+
+function checkDecision(input) {
+	if (/^[a-z][a-z0-9]{1,5}-\d{1,9}$/i.test(input.taskId.trim()))
+		throw new Error("Укажите taskId из get_bug для записи по id.");
+	const day = input.reviewOn;
+	if (day !== undefined) {
+		const date = new Date(day);
+		if (
+			!/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+			day.startsWith("0000") ||
+			!Number.isFinite(date.getTime()) ||
+			date.toISOString().slice(0, 10) !== day
+		)
+			throw new Error("Укажите существующую дату review_on в формате ГГГГ-ММ-ДД");
+	}
 }
 
 export function bugTestRoundTools(target, request) {
@@ -81,15 +117,15 @@ export function bugTestRoundTools(target, request) {
 		if (image_id) params.set("imageId", image_id);
 		return request(target, `/api/mcp/read/bug-test-rounds?${params}`, undefined, Boolean(image_id));
 	};
-	function tool(name, description, fields, required, handler) {
-		const properties = { target, task_id: id, ...fields };
+	function tool(name, description, fields, required, handler, selector = { task_id: id }) {
+		const properties = { target, ...selector, ...fields };
 		return {
 			name,
 			description,
 			inputSchema: {
 				type: "object",
 				properties,
-				required: ["task_id", ...required],
+				required: [...Object.keys(selector), ...required],
 				additionalProperties: false,
 			},
 			handler(args) {
@@ -104,7 +140,7 @@ export function bugTestRoundTools(target, request) {
 			`${description} Нужен WRITE.`,
 			{ ...submission, ...fields },
 			["submission_key", ...required],
-			({ target, ...fields }) => {
+			async ({ target, ...fields }) => {
 				// Только поля объявленной схемы. Канал и автор определяются в облаке.
 				const input = Object.fromEntries(
 					Object.entries(fields).map(([key, value]) => [
@@ -113,11 +149,64 @@ export function bugTestRoundTools(target, request) {
 					]),
 				);
 				input.action = typeof action === "string" ? action : action(input);
+				if (action === "defer" || action === "resume") {
+					checkDecision(input);
+					return checkCard(await request(target, "/api/mcp/bug-deferral", input), input);
+				}
 				return request(target, "/api/mcp/bug-test-rounds", input);
 			},
 		);
 	}
 	return [
+		tool(
+			"get_bug",
+			"Прочитать недочёт по id или ключу (ACT-12). Для записи используйте полученные taskId и version. В ответе есть статус, блокировка, отсрочка и история решений.",
+			{},
+			[],
+			async ({ target, task_id }) =>
+				checkCard(
+					await request(
+						target,
+						`/api/mcp/read/bug-deferral?${new URLSearchParams({ taskId: task_id })}`,
+					),
+				),
+		),
+		tool(
+			"list_deferred_bugs",
+			"Найти отложенные недочёты пространства по slug. До 50 по убыванию номера. Для продолжения передайте nextBefore в before.",
+			{ before: { type: "integer", minimum: 1, maximum: 999999999 } },
+			[],
+			async ({ target, workspace, before }) => {
+				const params = new URLSearchParams({ workspace });
+				if (before !== undefined) params.set("before", String(before));
+				const result = await request(target, `/api/mcp/read/deferred-bugs?${params}`);
+				if (
+					!Array.isArray(result?.items) ||
+					!(result.nextBefore === null || Number.isSafeInteger(result.nextBefore))
+				)
+					throw new Error("Облако не вернуло список. Проверьте версию сервера.");
+				return result;
+			},
+			{ workspace: id },
+		),
+		write(
+			"defer_bug",
+			"Отложить недочёт с причиной. Передайте taskId и version из get_bug в task_id и expected_version. Необязательный день review_on (ГГГГ-ММ-ДД) не возобновляет работу автоматически.",
+			{
+				expected_version: version,
+				reason: { ...string, minLength: 1 },
+				review_on: { ...string, format: "date" },
+			},
+			["expected_version", "reason"],
+			"defer",
+		),
+		write(
+			"resume_bug",
+			"Возобновить отложенный недочёт на прежнем этапе. Передайте taskId и version из get_bug в task_id и expected_version.",
+			{ expected_version: version },
+			["expected_version"],
+			"resume",
+		),
 		tool(
 			"get_bug_test_rounds",
 			"Прочитать историю недочёта, проверки, версии, авторов и комментарии. Сначала новые раунды. Для оригинала используйте get_bug_test_round_image.",
