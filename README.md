@@ -3,7 +3,7 @@
 # actari
 
 [![npm](https://img.shields.io/npm/v/actari-mcp)](https://www.npmjs.com/package/actari-mcp)
-[![skills.sh](https://img.shields.io/badge/skills.sh-2_skills-8A2BE2)](https://skills.sh/actari/actari-mcp)
+[![skills.sh](https://img.shields.io/badge/skills.sh-3_skills-8A2BE2)](https://skills.sh/actari/actari-mcp)
 <!-- TODO: когда каталог проиндексирует установки, вернуть живой счётчик: https://skills.sh/b/actari/actari-mcp -->
 
 **A task journal for AI agents. The rules are yours.**
@@ -28,7 +28,7 @@ item) and the cloud builds the Telegram release message from them.
 **What each part is for.** The **MCP server** (`actari-mcp`) is the journal on
 your machine: the agent keeps tasks, reports and artifacts in it with tools,
 and it pushes them to the cloud. The **skills** teach the agent: `actari`
-the journal protocol and `feature` the working order for one feature (see
+the journal protocol, `accept` independent review and `feature` the workflow (see
 [First feature in 10 minutes](#first-feature-in-10-minutes)). The protocol:
 register the project first, run a task from a human through the journal,
 publish a feature from a discussion with `publish_intent`, take work from
@@ -568,19 +568,32 @@ and use it locally with `set_policy`.
 
 ## Skills
 
-The package ships two skills:
+The package ships three skills.
 
 - `actari` - the journal protocol and the pointer to `get_policy`.
 - `feature` - the working order for one feature: intent with one
   confirmation, 1-3 tasks, acceptance by someone other than the author,
   summary, release record. In Claude Code it is `actari:feature`.
 
-Install via the Claude Code plugin (both skills come with it), or:
+- `accept` - independent verification of a reported task, including a direct
+  review or a post-merge check. In Claude Code it is `actari:accept`.
+
+Install via the Claude Code plugin or select the skills individually.
 
 ```bash
 npx skills add actari/actari-mcp --skill actari
 npx skills add actari/actari-mcp --skill feature
+npx skills add actari/actari-mcp --skill accept
 ```
+
+### Repository conventions
+
+Commit `.agents/skills/<project>-feature/SKILL.md` for planning and
+`.agents/skills/<project>-accept/SKILL.md` for review. Each skill looks
+up its own extension in the target Git worktree. Either file can stand
+alone. Link to the relevant project docs, specify the base ref and checks,
+and say if owner review is required. Keep these files in your repository
+so package updates leave them intact. Without extensions the usual flow applies.
 
 ## License
 

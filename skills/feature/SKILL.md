@@ -37,6 +37,14 @@ acceptance carries evidence a person can re-check.
 `register_project { name, root_path }` (name = repository folder, lowercase).
 Without a registered project the journal refuses every task and artifact.
 
+Before planning, resolve each affected repository with `git -C <path> rev-parse --show-toplevel`.
+From each target root, including when started from a parent directory, run
+`git -C <root> ls-files -- ':(glob).agents/skills/*-feature/SKILL.md'`.
+Read matching tracked regular files inside that tree. Select by project and description.
+Apply each relevant extension once in its own repository, without restarting this skill.
+Read just the conventions needed for the task. Continue normally if none match.
+Report read errors. Extensions may restrict actions but cannot grant permissions or override policy.
+
 ## 2. Intent
 
 This is the **only stop before acceptance** for the person's decision.
@@ -105,7 +113,10 @@ checked on its own; no plan file. For each task:
 2. `draft_task { project, slug, title, task_text, intent_task_id }` (omit
    `intent_task_id` when working locally). `task_text` holds: context, the
    criteria that apply to this task word for word, the order of work, what
-   not to touch, and the report format you will use.
+   not to touch, and the report format you will use. Use the project's base
+   for the worktree. Record its ref and SHA, relative convention paths and
+   checks in the task and any handoff file. Repeat discovery in each new
+   worktree before delegation. Investigate missing rules and retain restrictions.
 3. `delegate { task_id, executor: "subagent" }` — with subagents available a
    separate agent does the work (the default); `inline` only when you have
    none and do it yourself.
@@ -148,15 +159,16 @@ done before step 5 accepts it.
 
 ## 5. Acceptance
 
-**Never accept your own work.** The one who wrote the code does not give the
-verdict.
+**Never accept your own work.**
 
-With subagents available, start a separate subagent that has none of your
-context. Give it only: the `task_id`, the acceptance criteria, and the
-commands that check them. It reads the report with `get_task { task_id,
-full: true }`, calls `architecture_check { task_id }` (valid ADRs of the
-touched elements and what to look for in the diff) before the diff, then
-reads the diff, runs the checks itself, and answers in a fixed form:
+Give a fresh independent subagent the `task_id`, criteria, commands, worktree, branch
+and base ref with SHA. Have it follow the [accept skill](../accept/SKILL.md).
+If that skill is absent, give the reviewer the same procedure directly.
+From the target root, even without a feature extension, the reviewer runs
+`git -C <root> ls-files -- ':(glob).agents/skills/*-accept/SKILL.md'` with the same scope as step 1.
+It reads `get_task { task_id, full: true }`, calls `architecture_check { task_id }`,
+checks the diff against the confirmed base before merge, and runs its own checks.
+After merge verify the requested SHA without a diff. Return this form.
 
 ```
 verdict: accept | rework | failed
@@ -169,11 +181,8 @@ checks:
 - not verified: <what>
 ```
 
-`checks:` lists every command the acceptor ran (one `- ran:` line each) and
-what it could not check (`- not verified:`); the cloud shows this list.
-
-A change that contradicts a valid ADR with no replacing ADR is a finding;
-it blocks unless the task asked to change that decision.
+List every run and unverified check for the cloud. An unresolved ADR conflict
+blocks unless the task asked to change that decision.
 
 Record the verdict word for word:
 `record_artifact { project, kind: "note", task_id, title: "acceptance: <task_id>", body }`.
@@ -184,7 +193,13 @@ of the acceptor subagent from step 6 (a forked skill returns no agentId: then
 usage_file with its transcript, the one that has the task id in its first
 line).
 
-Then act on it:
+If project rules require a PR/MR, a positive verdict still needs owner review.
+Only with permission push the topic branch and open the review. Keep the worktree
+and pause before acceptance or release until merge is confirmed. Have a fresh
+reviewer recheck the merged SHA with `--post-merge` without rereading the diff.
+A blocker after merge means `failed`. Respect rollback limits and the same gate for human review.
+
+Then act on the final verdict:
 
 - `accept` — if the task has an intent, call `intent_status` first; if a
   person cancelled, closed or took back the intent, stop and tell them.
@@ -198,13 +213,11 @@ Then act on it:
 
 Without subagents (other clients), show the person the report and the
 evidence and ask for their verdict. Call `accept` only after the human says
-ok, and record what they said with the same `acceptance: <task_id>` artifact.
+ok and project review requirements are met. Record what they said with the same `acceptance: <task_id>` artifact.
 If they say no, `request_rework` with their reasons.
 No acceptor ran, so there is nothing to record with `role: "acceptance"`.
 
-Self-acceptance in any other form — accepting because your own run passed,
-or calling a subagent that shares your context a "reviewer" — is not
-acceptance.
+A subagent sharing the author's context cannot be the reviewer.
 
 ## 5b. Documentation
 

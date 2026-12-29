@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +57,12 @@ test("quickstart: npm-архив, пустой HOME, локальный цикл
 	const untar = spawnSync("tar", ["-xzf", tarball, "-C", unpacked], { encoding: "utf8" });
 	assert.equal(untar.status, 0, untar.stderr);
 	const pkgDir = join(unpacked, "package");
-	for (const file of ["server.mjs", "skills/feature/SKILL.md", "skills/actari/SKILL.md"]) {
+	for (const file of [
+		"server.mjs",
+		"skills/feature/SKILL.md",
+		"skills/actari/SKILL.md",
+		"skills/accept/SKILL.md",
+	]) {
 		assert.ok(existsSync(join(pkgDir, file)), `в архиве есть ${file}`);
 	}
 	assert.equal(existsSync(join(pkgDir, "test")), false, "тестов в архиве нет");
@@ -73,10 +78,35 @@ test("quickstart: npm-архив, пустой HOME, локальный цикл
 
 	const c = startMcp(t, env, join(pkgDir, "server.mjs"));
 
+	// Извлекаем только pathspec из поставляемых инструкций. Текст скилла не исполняем.
+	const feature = readFileSync(join(pkgDir, "skills/feature/SKILL.md"), "utf8");
+	const accept = readFileSync(join(pkgDir, "skills/accept/SKILL.md"), "utf8");
+	const patterns = (skill) => [...skill.matchAll(/ls-files -- '([^']+)'/g)].map((m) => m[1]);
+	const [plan, fallback] = patterns(feature);
+	const [review] = patterns(accept);
+	assert.ok(plan && review);
+	assert.equal(fallback, review);
+	const tracked = (pattern) => {
+		const result = spawnSync("git", ["ls-files", "--", pattern], { cwd: repo, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout.trim().split("\n").filter(Boolean);
+	};
+	assert.deepEqual(tracked(plan), []);
+	assert.deepEqual(tracked(review), []);
+	for (const name of ["shop-feature", "shop-accept", "shop-api", "old/x-accept", "accept"]) {
+		const dir = join(repo, ".agents", "skills", name);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "SKILL.md"), name);
+	}
+	const add = spawnSync("git", ["add", "-f", ".agents/skills"], { cwd: repo, encoding: "utf8" });
+	assert.equal(add.status, 0, add.stderr);
+	assert.deepEqual(tracked(plan), [".agents/skills/shop-feature/SKILL.md"]);
+	assert.deepEqual(tracked(review), [".agents/skills/shop-accept/SKILL.md"]);
+
 	// 3. Каждый инструмент из скилла feature есть в tools/list.
 	const list = await c.call("tools/list", {});
 	const available = new Set(list.result.tools.map((tool) => tool.name));
-	const skill = readFileSync(join(pkgDir, "skills", "feature", "SKILL.md"), "utf8");
+	const skill = feature;
 	const named = [...toolNamesIn(skill)].filter((name) => !NOT_TOOLS.has(name));
 	assert.ok(named.length >= 15, `в скилле найдено слишком мало инструментов: ${named.join(", ")}`);
 	for (const name of named) {

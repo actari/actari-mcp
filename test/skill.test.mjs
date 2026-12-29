@@ -1,5 +1,4 @@
-// Скиллы едут внутри пакета: протокольный actari и методологический feature,
-// frontmatter корректен, остальных ролевых скиллов нет, каталог skills/ входит в files-whitelist.
+// Проверяем состав пакета, протокол журнала и совместимость ролей.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -9,8 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
-test("скиллы actari и feature: frontmatter, протокол, ссылка на политику", () => {
-	assert.deepEqual(readdirSync(join(ROOT, "skills")).sort(), ["actari", "feature"]);
+test("скиллы actari, feature и accept: frontmatter, протокол, ссылка на политику", () => {
+	assert.deepEqual(readdirSync(join(ROOT, "skills")).sort(), ["accept", "actari", "feature"]);
 	const path = join(ROOT, "skills", "actari", "SKILL.md");
 	assert.equal(existsSync(path), true);
 
@@ -112,6 +111,18 @@ test("скилл feature: frontmatter, шаги цикла, приёмка не 
 	for (const needle of ["record_release", "notes", "sync"]) {
 		assert.ok(release.includes(needle), `в выпуске есть ${needle}`);
 	}
+});
+
+test("отдельная приёмка и встроенная приёмка возвращают один формат для облака", () => {
+	const feature = readFileSync(join(ROOT, "skills", "feature", "SKILL.md"), "utf8");
+	const accept = readFileSync(join(ROOT, "skills", "accept", "SKILL.md"), "utf8");
+	assert.match(accept, /^---\nname: accept\ndescription: .+\n---/);
+	const verdict = (text) => text.match(/^```\n(verdict:[\s\S]*?)\n```$/m)?.[1];
+	const expected = verdict(section(feature, "## 5. Acceptance"));
+	assert.ok(expected?.includes("checks:"));
+	assert.equal(verdict(accept), expected);
+	assert.ok(accept.includes("--post-merge"));
+	assert.ok(feature.includes("../accept/SKILL.md"));
 });
 
 test("скилл feature: токены AI через log_usage", () => {
@@ -340,7 +351,7 @@ test("README: четыре шага, Node 22.5, перезапуск, паспо
 	assert.ok(section(text, "## Project passport").includes("`passport` prompt"));
 });
 
-test("версия 0.32.0 во всех манифестах", () => {
+test("версия 0.33.0 во всех манифестах", () => {
 	const read = (...parts) => JSON.parse(readFileSync(join(ROOT, ...parts), "utf8"));
-	assert.equal(read("package.json").version, "0.32.0");
+	assert.equal(read("package.json").version, "0.33.0");
 });
