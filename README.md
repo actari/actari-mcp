@@ -182,6 +182,69 @@ Data lives in `~/.actari/journal.db` (override with `ACTARI_DB`).
 On first start the server creates the directory and the database itself.
 `sync.json` always sits next to the database.
 
+### One local process for multiple sessions
+
+Starting with 0.34.0, you can run a single Actari server for all your local
+chats. This mode is opt-in. The default command still uses stdio.
+
+Run this once in a terminal under your normal login and leave it running.
+
+```sh
+npx -y actari-mcp@0.34.0 --http
+```
+
+From a checkout, use `node apps/mcp/server.mjs --http`. If you installed the
+journal with the monorepo installer, use `node "$HOME/.actari/server/server.mjs" --http`.
+For automatic startup, run the latter command with absolute paths as a
+per-user service (for example a macOS LaunchAgent). Restart that service after
+installing an update. All clients share the journal, cloud identity, polling
+loop and pending notifications. A notification may be delivered to any chat.
+
+Actari binds only to `http://127.0.0.1:47682/mcp`. On first start it creates
+`http-headers.json` next to the journal with a random local bearer token.
+Keep this file private (0600 on Unix). The service rejects browser Origin
+headers and requires the exact loopback Host. Keep it on your machine.
+The token grants full journal access. Use separate services, ports, credentials
+and databases for different trust boundaries.
+
+**Codex on macOS or Linux.** Disable the old stdio registration, including
+any external manager that might restore it. Move any sync environment settings
+from the old registration to the service, or use the existing private
+`sync.json` next to the database. Keep cloud credentials out of HTTP headers.
+Choose one connection method.
+
+- **Plugin** — from the installed package directory (or `apps/mcp`), run
+  `codex plugin marketplace add "$PWD"` followed by
+  `codex plugin add actari@actari-local`. The plugin connects to the default
+  service and leaves your skills alone. Keep this directory available.
+- **Direct configuration** — replace the command, arguments and environment
+  of the old entry in `~/.codex/config.toml` with the following settings.
+  Keep any existing tool approval rules.
+
+```toml
+[mcp_servers.actari]
+url = "http://127.0.0.1:47682/mcp"
+http_headers_helper = '/bin/cat "$HOME/.actari/http-headers.json"'
+```
+
+Set `ACTARI_HTTP_PORT` or `ACTARI_HTTP_HEADERS` on the service to change
+the port or private headers file. For custom paths or ports use the direct
+configuration and adjust both values. Existing users of the local Actari
+adapter can reuse its headers file by setting `ACTARI_HTTP_HEADERS` to that
+absolute path. Stop the adapter first. Never run two listeners on the same port.
+
+Restart the client and run `list_projects` from two sessions. Use
+`resolve_project` with an absolute path. In HTTP mode, pass the chat's
+working directory as `cwd` to `search_precedents` to boost matches from
+that project. Omit it for neutral ranking or set `project` for a strict
+filter. The shared process never changes its own working directory.
+
+The endpoint accepts one JSON-RPC message per POST (16 MiB maximum).
+It returns JSON responses and accepts notifications without a response body.
+There is no SSE stream. If a call is interrupted, check the journal before
+retrying a write. To return to stdio, disable the HTTP connection, stop
+the service and restore the original client entry.
+
 ## Search (`search_precedents`)
 
 `search_precedents { query, project?, limit?, full? }` looks for similar tasks

@@ -184,6 +184,11 @@ test("версия пакета одна во всех манифестах", ()
 	const read = (...parts) => JSON.parse(readFileSync(join(ROOT, ...parts), "utf8"));
 	const version = read("package.json").version;
 	assert.match(version, /^\d+\.\d+\.\d+$/);
+	assert.equal(
+		read("plugins", "actari", ".codex-plugin", "plugin.json").version,
+		version,
+		"Codex plugin.json",
+	);
 	assert.equal(read(".claude-plugin", "plugin.json").version, version, "plugin.json");
 	assert.equal(
 		read(".claude-plugin", "marketplace.json").plugins[0].version,
@@ -351,7 +356,7 @@ test("README: четыре шага, Node 22.5, перезапуск, паспо
 	assert.ok(section(text, "## Project passport").includes("`passport` prompt"));
 });
 
-test("версия 0.33.0 во всех манифестах", () => {
+test("версия 0.34.0 во всех манифестах", () => {
 	const read = (...parts) => JSON.parse(readFileSync(join(ROOT, ...parts), "utf8"));
-	assert.equal(read("package.json").version, "0.33.0");
+	assert.equal(read("package.json").version, "0.34.0");
 });

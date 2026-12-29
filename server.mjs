@@ -115,6 +115,7 @@ const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
 // строка неминуемо разъезжается с опубликованной.
 const PACKAGE_VERSION = JSON.parse(readFileSync(join(PACKAGE_DIR, "package.json"), "utf8")).version;
 
+const HTTP = process.argv.slice(2).includes("--http");
 const DB_PATH = resolveDbPath();
 const SCHEMA_PATH = readEnv("SCHEMA") ?? join(PACKAGE_DIR, "schema.sql");
 
@@ -746,11 +747,12 @@ function projectsByPath(all, path) {
 	);
 }
 
-// Проект каталога процесса: самый глубокий корень, внутри которого лежит cwd; нет — null.
-function currentProjectOfCwd() {
+// HTTP-клиент сообщает свой каталог на каждый запрос. У процесса сервиса свой cwd.
+function currentProjectOfCwd(clientCwd) {
 	try {
+		const cwd = HTTP ? clientCwd : process.cwd();
+		if (!cwd) return null;
 		const all = db.prepare("SELECT name, root_path FROM projects").all();
-		const cwd = process.cwd();
 		const inside = projectsByPath(all, cwd).filter((p) =>
 			withSlash(cwd).startsWith(withSlash(p.root_path)),
 		);
@@ -1023,20 +1025,32 @@ const TOOLS = [
 		name: "search_precedents",
 		description:
 			"Поиск похожих задач (задания + отчёты), артефактов и инцидентов по всем проектам: слова с морфологией " +
-			"(ru/en), проект текущего каталога выше остальных; артефакт — одной записью, свежайшей подходящей версией " +
+			(HTTP
+				? "(ru/en), cwd повышает приоритет проекта; "
+				: "(ru/en), проект текущего каталога выше остальных; ") +
+			"артефакт — одной записью, свежайшей подходящей версией " +
 			"(у старой версии — version_label). project — жёсткий фильтр (инциденты без проекта при нём не возвращаются). " +
 			"Инциденты — первые 280 символов; целиком — с full: true.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				query: { type: "string", description: "Ключевые слова (любой язык)" },
+				...(HTTP
+					? {
+							cwd: {
+								type: "string",
+								description:
+									"Абсолютный путь рабочего каталога клиента для ранжирования по проекту",
+							},
+						}
+					: {}),
 				limit: { type: "number", description: "Максимум задач и артефактов (default 5)" },
 				project: { type: "string", description: "Искать только в этом проекте" },
 				full: { type: "boolean", description: "true — инциденты целиком" },
 			},
 			required: ["query"],
 		},
-		handler: async ({ query, limit = 5, full = false, project }) => {
+		handler: async ({ query, limit = 5, full = false, project, cwd }) => {
 			const cfg = embeddingsConfig();
 			const embeddings = createEmbedder(cfg);
 			const result = await searchPrecedents(db, {
@@ -1044,7 +1058,7 @@ const TOOLS = [
 				project: project || null,
 				limit,
 				full,
-				currentProject: currentProjectOfCwd(),
+				currentProject: currentProjectOfCwd(cwd),
 				embeddings,
 				log: (line) => console.error(line),
 			});
@@ -2955,6 +2969,10 @@ function buildInstructions() {
 		PROTOCOL_INSTRUCTIONS,
 		`Правила работы задаёт политика проекта — get_policy { project }; краткая версия встроена в описания инструментов (сейчас: «${pickStartupPolicy(file).name}»).`,
 	];
+	if (HTTP)
+		lines.push(
+			"Общий сервер. Определяй проект через resolve_project с абсолютным path. Для приоритета текущего проекта в search_precedents передавай cwd. Для фильтрации указывай project.",
+		);
 	const cloudProjects = db
 		.prepare("SELECT name, cloud_workspace_id FROM projects WHERE cloud_workspace_id IS NOT NULL")
 		.all();
@@ -3103,30 +3121,26 @@ setInterval(() => {
 	});
 }, INTENT_POLL).unref();
 
-// ============ JSON-RPC поверх stdio (newline-delimited) ============
+// ============ JSON-RPC: общие обработчики для stdio и HTTP ============
 
-function respond(id, result) {
-	if (id === undefined || id === null) return;
-	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
-}
-
-function respondError(id, message, code = -32000) {
-	if (id === undefined || id === null) return;
-	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
-}
-
-function handle(msg) {
+async function handle(msg) {
 	const { id, method, params } = msg;
+	const respond = (result) => ({ jsonrpc: "2.0", id, result });
+	const respondError = (message, code = -32000) => ({
+		jsonrpc: "2.0",
+		id,
+		error: { code, message },
+	});
 	try {
 		if (method === "initialize") {
-			respond(id, {
+			return respond({
 				protocolVersion: params?.protocolVersion ?? "2024-11-05",
 				capabilities: { tools: {}, prompts: {} },
 				serverInfo: { name: "actari", version: PACKAGE_VERSION },
 				instructions: buildInstructions(),
 			});
 		} else if (method === "prompts/list") {
-			respond(id, {
+			return respond({
 				prompts: PROMPTS.map(({ name, description, arguments: args }) => ({
 					name,
 					description,
@@ -3136,7 +3150,7 @@ function handle(msg) {
 		} else if (method === "prompts/get") {
 			const prompt = PROMPTS.find((p) => p.name === params?.name);
 			if (!prompt) throw new Error(`Неизвестный промпт: ${params?.name}`);
-			respond(id, {
+			return respond({
 				description: prompt.description,
 				messages: [
 					{
@@ -3145,12 +3159,10 @@ function handle(msg) {
 					},
 				],
 			});
-		} else if (method === "notifications/initialized") {
-			// notification — ответа не требует
 		} else if (method === "ping") {
-			respond(id, {});
+			return respond({});
 		} else if (method === "tools/list") {
-			respond(id, {
+			return respond({
 				tools: TOOLS.map(({ name, description, inputSchema }) => ({
 					name,
 					description,
@@ -3166,60 +3178,62 @@ function handle(msg) {
 			// report записал ReportSubmitted с пустым payload — отчёт потерян).
 			const check = checkToolArguments(tool.inputSchema, args);
 			if (check.missing.length || check.wrongType.length) {
-				respond(id, {
+				return respond({
 					content: contentWithNotices(
 						`Ошибка: ${formatToolArgumentsError(tool.name, tool.inputSchema, check)}`,
 					),
 					isError: true,
 				});
-			} else {
-				// Promise.resolve поддерживает и синхронные, и async-хендлеры (sync).
-				// Строковый результат — готовый текст ответа, объект — JSON.
-				Promise.resolve()
-					.then(() => tool.handler(args))
-					.then((result) => {
-						const text =
-							typeof result === "string" || tool.name === "get_bug_test_round_image"
-								? result
-								: JSON.stringify(result, null, 2);
-						const content = contentWithNotices(text);
-						if (check.unknown.length)
-							content.push({
-								type: "text",
-								text: formatUnknownHint(tool.inputSchema, check.unknown),
-							});
-						respond(id, { content });
-					})
-					.catch((err) => {
-						respond(id, {
-							content: contentWithNotices(`Ошибка: ${err.message}`),
-							isError: true,
-						});
+			}
+			try {
+				const result = await tool.handler(args);
+				const text =
+					typeof result === "string" || tool.name === "get_bug_test_round_image"
+						? result
+						: JSON.stringify(result, null, 2);
+				const content = contentWithNotices(text);
+				if (check.unknown.length)
+					content.push({
+						type: "text",
+						text: formatUnknownHint(tool.inputSchema, check.unknown),
 					});
+				return respond({ content });
+			} catch (err) {
+				return respond({
+					content: contentWithNotices(`Ошибка: ${err.message}`),
+					isError: true,
+				});
 			}
 		} else {
-			respondError(id, `Unsupported method: ${method}`, -32601);
+			return respondError(`Unsupported method: ${method}`, -32601);
 		}
 	} catch (err) {
-		respondError(id, err instanceof Error ? err.message : String(err));
+		return respondError(err instanceof Error ? err.message : String(err));
 	}
 }
 
-let buffer = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-	buffer += chunk;
-	while (true) {
-		const nl = buffer.indexOf("\n");
-		if (nl === -1) break;
-		const line = buffer.slice(0, nl).trim();
-		buffer = buffer.slice(nl + 1);
-		if (!line) continue;
-		try {
-			handle(JSON.parse(line));
-		} catch {
-			console.error("actari: непарсимая строка входа");
+if (HTTP) {
+	const { startHttp } = await import("./http.mjs");
+	startHttp(handle, DB_PATH);
+} else {
+	let buffer = "";
+	process.stdin.setEncoding("utf8");
+	process.stdin.on("data", (chunk) => {
+		buffer += chunk;
+		while (true) {
+			const nl = buffer.indexOf("\n");
+			if (nl === -1) break;
+			const line = buffer.slice(0, nl).trim();
+			buffer = buffer.slice(nl + 1);
+			if (!line) continue;
+			try {
+				const msg = JSON.parse(line);
+				if (msg?.id == null) continue;
+				handle(msg).then((reply) => process.stdout.write(`${JSON.stringify(reply)}\n`));
+			} catch {
+				console.error("actari: непарсимая строка входа");
+			}
 		}
-	}
-});
-process.stdin.on("end", () => process.exit(0));
+	});
+	process.stdin.on("end", () => process.exit(0));
+}

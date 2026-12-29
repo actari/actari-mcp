@@ -1,0 +1,8 @@
+{
+	"mcpServers": {
+		"actari": {
+			"url": "http://127.0.0.1:47682/mcp",
+			"http_headers_helper": "/bin/cat \"$HOME/.actari/http-headers.json\""
+		}
+	}
+}
