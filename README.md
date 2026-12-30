@@ -190,7 +190,7 @@ chats. This mode is opt-in. The default command still uses stdio.
 Run this once in a terminal under your normal login and leave it running.
 
 ```sh
-npx -y actari-mcp@0.34.0 --http
+npx -y actari-mcp@0.34.1 --http
 ```
 
 From a checkout, use `node apps/mcp/server.mjs --http`. If you installed the

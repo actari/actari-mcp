@@ -533,6 +533,51 @@ function persistScope({ dbPath, env, projects, key, log }) {
 	}
 }
 
+// Читаем журнал по seq. Курсор чтения двигается и по исключённым событиям,
+// а курсор облака может уже быть впереди при повторной отправке с нуля.
+// .all() ограничен одной страницей: во время HTTP-запроса SQLite не держит
+// открытый итератор или транзакцию чтения.
+function* eventBatches(page, from, through, scope, log) {
+	if (scope.projects?.size === 0) {
+		log("actari-sync: нет привязанных проектов, чтение событий пропущено");
+		return;
+	}
+	let after = from;
+	let scanned = 0;
+	let matched = 0;
+	let batch = [];
+	while (after < through) {
+		const rows = page.all(after, through, BATCH_SIZE);
+		if (!rows.length) break;
+		for (const row of rows) {
+			after = row.seq;
+			scanned++;
+			const event = {
+				seq: row.seq,
+				taskId: row.task_id,
+				type: row.type,
+				at: row.at,
+				payload: parsePayload(row.payload),
+			};
+			if (!shouldSyncEvent(event, scope.projects)) continue;
+			batch.push(toCloudEvent(event));
+			matched++;
+			if (batch.length === BATCH_SIZE) {
+				yield batch;
+				batch = [];
+			}
+		}
+	}
+	if (batch.length) yield batch;
+	if (scope.projects) {
+		log(
+			`actari-sync: область — ${scope.source === "env" ? "ACTARI_SYNC_PROJECTS" : "маппинг"}: ` +
+				`${[...scope.projects].join(", ") || "(пусто)"}; отфильтровано ${scanned - matched} из ${scanned}`,
+		);
+	}
+	log(`actari-sync: событий за курсором ${from}: ${matched}`);
+}
+
 // Пуш журнала в ОДНУ цель (один сервер, один личный токен): облако отдаёт
 // список пространств пользователя, и журнал раскладывается по КАЖДОМУ из них
 // согласно маппингу cloud_workspace_id. Курсор, область и состояние области —
@@ -554,6 +599,7 @@ export async function pushToTarget({
 		return { error: "конфиг синка неполный: нужны url, token и journalId" };
 	}
 
+	let db;
 	try {
 		// Заголовок — как ждёт authenticateMcpRequest: Authorization: Bearer <McpToken>
 		const headers = {
@@ -580,30 +626,19 @@ export async function pushToTarget({
 			return { pushed: 0, lastSeq: 0, workspaces: [] };
 		}
 
-		// Журнал читаем один раз: реестр проектов (источник маппинга) и все
-		// события — дальше каждая пара (пространство, курсор) фильтрует своё.
-		let projects = [];
-		let allEvents;
-		const db = new DatabaseSync(dbPath, { readOnly: true });
+		// Единую верхнюю границу для всех пространств фиксируем до первого POST.
+		// Журнал только дописывается. Новые события заберёт следующий пуш.
+		db = new DatabaseSync(dbPath, { readOnly: true });
+		const through = db.prepare("SELECT coalesce(max(seq), 0) AS seq FROM events").get().seq;
+		const page = db.prepare(
+			"SELECT seq, task_id, type, at, payload FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+		);
+		let projects;
 		try {
-			// Древняя база без таблицы projects не должна ронять пуш.
-			try {
-				projects = db.prepare("SELECT name, cloud_workspace_id FROM projects").all();
-			} catch {
-				projects = [];
-			}
-			allEvents = db
-				.prepare("SELECT seq, task_id, type, at, payload FROM events ORDER BY seq")
-				.all()
-				.map((row) => ({
-					seq: row.seq,
-					taskId: row.task_id,
-					type: row.type,
-					at: row.at,
-					payload: parsePayload(row.payload),
-				}));
-		} finally {
-			db.close();
+			projects = db.prepare("SELECT name, cloud_workspace_id FROM projects").all();
+		} catch {
+			// Старые журналы без таблицы projects.
+			projects = [];
 		}
 
 		const results = [];
@@ -644,34 +679,13 @@ export async function pushToTarget({
 				);
 			}
 
-			const beyond = allEvents.filter((event) => event.seq > from);
-			const rows = beyond
-				.filter((event) => shouldSyncEvent(event, scope.projects))
-				.map(toCloudEvent);
-			if (scope.projects) {
-				wsLog(
-					`actari-sync: область — ${scope.source === "env" ? "ACTARI_SYNC_PROJECTS" : "маппинг"}: ` +
-						`${[...scope.projects].join(", ") || "(пусто)"}; отфильтровано ${beyond.length - rows.length} из ${beyond.length}`,
-				);
-			}
-			// Область текущего пуша — её запишем в состояние после успеха.
-			const scopeForState = scope.projects ? [...scope.projects] : null;
-			wsLog(`actari-sync: событий за курсором ${from}: ${rows.length}`);
-
-			if (rows.length === 0) {
-				persistScope({ dbPath, env, projects: scopeForState, key: stateKey, log: wsLog });
-				results.push({ id: ws.id, slug: ws.slug, pushed: 0, lastSeq: ws.lastSeq });
-				continue;
-			}
-
 			let cursor = ws.lastSeq;
 			let pushed = 0;
 			let wsError = null;
 			// Предупреждения ingest (план 1 §8.6): событие принято, но что-то в нём
 			// не сошлось с облаком — агент должен узнать, а не гадать.
 			const warnings = [];
-			for (let i = 0; i < rows.length; i += BATCH_SIZE) {
-				const batch = rows.slice(i, i + BATCH_SIZE);
+			for (const batch of eventBatches(page, from, through, scope, wsLog)) {
 				// Не пропускаем отдельные события с продвижением курсора за них.
 				// Следующая отправка пересчитает область и выберет события заново.
 				if (
@@ -716,6 +730,7 @@ export async function pushToTarget({
 			}
 			// Состояние пишем только после полного успеха: оборвался пуш — область
 			// не зафиксирована, следующий заход при необходимости повторит пересинк.
+			const scopeForState = scope.projects ? [...scope.projects] : null;
 			persistScope({ dbPath, env, projects: scopeForState, key: stateKey, log: wsLog });
 			results.push({
 				id: ws.id,
@@ -741,6 +756,8 @@ export async function pushToTarget({
 		return summary;
 	} catch (err) {
 		return { error: err instanceof Error ? err.message : String(err) };
+	} finally {
+		db?.close();
 	}
 }
 

@@ -775,6 +775,96 @@ test("pushJournal: предупреждения облака доходят до
 	assert.equal("warnings" in second.targets[0].workspaces[0], false);
 });
 
+// Представление выдаёт ошибку SQLite при чтении payload за допустимыми границами.
+// Проверяем объём чтения без зависимости от GC, времени исполнения и размера RSS.
+function guardedJournal(first, last) {
+	const dbPath = join(tmpDir(), "journal.db");
+	const db = new DatabaseSync(dbPath);
+	try {
+		db.exec(`
+			CREATE TABLE journal (seq INTEGER PRIMARY KEY);
+			WITH RECURSIVE numbers(n) AS (
+				SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ${BATCH_SIZE + 1}
+			) INSERT INTO journal SELECT n FROM numbers;
+			CREATE VIEW events AS
+			SELECT seq, 'test/a' AS task_id, 'Delegated' AS type, '2026-01-01' AS at,
+				CASE WHEN seq BETWEEN ${first} AND ${last} THEN '{}' ELSE json('forbidden') END AS payload
+			FROM journal;
+		`);
+	} finally {
+		db.close();
+	}
+	return dbPath;
+}
+
+test("pushJournal: SQLite не читает payload до курсора включительно", async (t) => {
+	const dbPath = guardedJournal(BATCH_SIZE + 1, BATCH_SIZE + 1);
+	const cloud = await startMockCloud(t);
+	cloud.state.cursors.set(cursorKey(WORKSPACE, JOURNAL), BATCH_SIZE);
+	const config = { url: cloud.url, token: TOKEN, journalId: JOURNAL };
+	assertOneTarget(await pushJournal({ dbPath, config }), { pushed: 1, lastSeq: BATCH_SIZE + 1 });
+	assertOneTarget(await pushJournal({ dbPath, config }), { pushed: 0, lastSeq: BATCH_SIZE + 1 });
+	assert.deepEqual(appliedSeqs(cloud), [BATCH_SIZE + 1]);
+});
+
+test("pushJournal: без привязанных проектов не читает payload чужих пространств", async (t) => {
+	const dbPath = guardedJournal(0, 0);
+	const cloud = await startMockCloud(t, { workspaces: [ALPHA_WS, OTHER_WS] });
+	const result = await pushJournal({
+		dbPath,
+		config: { url: cloud.url, token: TOKEN, journalId: JOURNAL },
+	});
+	assert.equal(result.error, undefined);
+	assert.deepEqual(
+		result.targets[0].workspaces.map((ws) => ws.pushed),
+		[0, 0],
+	);
+	assert.equal(cloud.state.posts, 0);
+});
+
+test("pushJournal: при отказе на первой пачке не читает следующую", async (t) => {
+	const dbPath = guardedJournal(1, BATCH_SIZE);
+	const cloud = await startMockCloud(t, { forbidPostTo: [WORKSPACE] });
+	const result = await pushJournal({
+		dbPath,
+		config: { url: cloud.url, token: TOKEN, journalId: JOURNAL },
+	});
+	assert.match(result.targets[0].error, /HTTP 403/);
+	assert.equal(cloud.state.posts, 1);
+});
+
+test("pushJournal: добавленные во время POST события ждут следующего пуша", async (t) => {
+	const dbPath = makeJournalDb(tmpDir());
+	const { db, raw } = openDb(dbPath);
+	t.after(() => db.close());
+	const append = () => raw("_general", "IncidentRecorded", { description: "x", lesson: "y" });
+	for (let i = 0; i < BATCH_SIZE; i++) append();
+	const cloud = await startMockCloud(t, {
+		beforeBatchReply: (n) => {
+			if (n === 1) append();
+		},
+	});
+	const config = { url: cloud.url, token: TOKEN, journalId: JOURNAL };
+	const lastSeq = BATCH_SIZE + 10;
+	assertOneTarget(await pushJournal({ dbPath, config }), { pushed: lastSeq, lastSeq });
+	assertOneTarget(await pushJournal({ dbPath, config }), { pushed: 1, lastSeq: lastSeq + 1 });
+});
+
+test("pushJournal: полностью отфильтрованная страница не прерывает отправку", async (t) => {
+	const dbPath = makeMultiProjectDb(tmpDir(), { mappings: { alpha: WORKSPACE } });
+	const { db, raw } = openDb(dbPath);
+	for (let i = 0; i < BATCH_SIZE * 2; i++)
+		raw("_general", "IncidentRecorded", { description: "x", lesson: "y" });
+	raw("_general", "ArtifactRecorded", { project: "alpha", kind: "note", title: "z", body: "z" });
+	db.close();
+	const cloud = await startMockCloud(t);
+	const config = { url: cloud.url, token: TOKEN, journalId: JOURNAL };
+	const lastSeq = 9 + BATCH_SIZE * 2;
+	assertOneTarget(await pushJournal({ dbPath, config }), { pushed: 4, lastSeq });
+	assert.deepEqual(appliedSeqs(cloud), [3, 4, 8, lastSeq]);
+	assert.equal(cloud.state.posts, 1);
+});
+
 test("pushJournal: батчи по 200 (несколько POST)", async (t) => {
 	const dir = tmpDir();
 	const dbPath = makeJournalDb(dir); // 10 событий

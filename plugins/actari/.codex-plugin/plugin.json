@@ -1,6 +1,6 @@
 {
 	"name": "actari",
-	"version": "0.34.0",
+	"version": "0.34.1",
 	"description": "Connect Codex to one running local Actari MCP service. Start actari-mcp --http first.",
 	"mcpServers": "./.mcp.json",
 	"interface": {
